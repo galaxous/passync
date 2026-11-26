@@ -1,0 +1,30 @@
+[package]
+name = "passync-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+blake3.workspace = true
+rusqlite.workspace = true
+csv.workspace = true
+url.workspace = true
+aes.workspace = true
+cbc.workspace = true
+pbkdf2.workspace = true
+sha1.workspace = true
+hmac.workspace = true
+rand.workspace = true
+hex.workspace = true
+chrono.workspace = true
+notify.workspace = true
+dirs.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "2.11"

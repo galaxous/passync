@@ -1,0 +1,19 @@
+[package]
+name = "passync-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "passync"
+path = "src/main.rs"
+
+[dependencies]
+passync-core = { path = "../passync-core" }
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+serde_json.workspace = true
+dirs.workspace = true
+chrono.workspace = true

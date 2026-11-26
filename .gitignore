@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Node / UI
+node_modules/
+ui/node_modules/
+ui/dist/
+.DS_Store
+
+# Never commit any CSV or SQLite files
+*.csv
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.pem
+
+# IDE
+.idea/
+.vscode/
