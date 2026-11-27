@@ -82,6 +82,7 @@ export default function App() {
   const [status, setStatus] = useState<AppStatusDto | null>(null);
   const [selectedProfile, setSelectedProfile] = useState<string>("Default");
   const [appleCsvPath, setAppleCsvPath] = useState<string>("");
+  const [chromeCsvPath, setChromeCsvPath] = useState<string>("");
   const [diff, setDiff] = useState<UiDiffResponseDto | null>(null);
   const [filterTab, setFilterTab] = useState<FilterTab>("changes");
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
@@ -183,7 +184,7 @@ export default function App() {
       const res = await invoke<UiDiffResponseDto>("compute_three_way_diff", {
         profile: selectedProfile,
         appleCsvOverride: appleCsvPath.trim() ? appleCsvPath.trim() : null,
-        chromeCsvOverride: null,
+        chromeCsvOverride: chromeCsvPath.trim() ? chromeCsvPath.trim() : null,
       });
       setDiff(res);
       await refreshStatus(selectedProfile);
@@ -230,7 +231,10 @@ export default function App() {
     }
   };
 
-  const openDeepLink = async (target: "apple" | "chrome" | "ramdisk", domain?: string) => {
+  const openDeepLink = async (
+    target: "apple" | "chrome" | "chrome_settings" | "ramdisk" | "fda",
+    domain?: string
+  ) => {
     try {
       await invoke("open_external_deep_link", { target, domain: domain || null });
     } catch (e: any) {
@@ -317,66 +321,82 @@ export default function App() {
       </header>
 
       {/* Controls Bar */}
-      <section className="px-6 py-4 bg-slate-900/40 border-b border-slate-800/80 grid grid-cols-12 gap-4 items-end">
-        <div className="col-span-3">
+      <section className="px-6 py-4 bg-slate-900/40 border-b border-slate-800/80 grid grid-cols-12 gap-3 items-end">
+        <div className="col-span-4">
           <label className="block text-xs font-medium text-slate-400 mb-1">
-            Chrome Profile (Direct SQLite + Keychain)
+            Apple Passwords CSV (Auto-detects on `/Volumes/PassyncRAM`)
           </label>
-          <select
-            value={selectedProfile}
-            onChange={(e) => setSelectedProfile(e.target.value)}
-            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
-          >
-            {(status?.chrome_profiles?.length ? status.chrome_profiles : ["Default"]).map((p) => (
-              <option key={p} value={p}>
-                {p} {status?.chrome_running ? "(Chrome Running)" : "(Chrome Closed — Direct Write Ready)"}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="col-span-5">
-          <label className="block text-xs font-medium text-slate-400 mb-1">
-            Apple Passwords CSV Path (Defaults to In-Memory `/Volumes/PassyncRAM/apple_export.csv`)
-          </label>
-          <div className="flex gap-2">
+          <div className="flex gap-1.5">
             <input
               type="text"
               value={appleCsvPath}
               onChange={(e) => setAppleCsvPath(e.target.value)}
-              placeholder={
-                status?.apple_export_expected_path || "/Volumes/PassyncRAM/apple_export.csv"
-              }
-              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              placeholder="Auto-detect on /Volumes/PassyncRAM"
+              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
             />
             <button
               onClick={() => openDeepLink("apple")}
-              className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 whitespace-nowrap flex items-center gap-1"
-              title="Open macOS Passwords.app to export/import via Touch ID"
+              className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 whitespace-nowrap flex items-center gap-1"
+              title="Open macOS Passwords.app (File -> Export All Passwords to /Volumes/PassyncRAM)"
             >
-              <span>Passwords.app</span>
+              <span>iCloud</span>
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
 
-        <div className="col-span-4 flex items-center justify-end gap-2">
+        <div className="col-span-5">
+          <label className="block text-xs font-medium text-slate-400 mb-1">
+            Google Chrome Source (RAM Disk CSV Auto-Detect OR Direct SQLite Profile)
+          </label>
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              value={chromeCsvPath}
+              onChange={(e) => setChromeCsvPath(e.target.value)}
+              placeholder="Auto-detect Chrome CSV on RAM Disk (or leave empty for SQLite)"
+              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+            <select
+              value={selectedProfile}
+              onChange={(e) => setSelectedProfile(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+              title="Chrome Profile for Direct SQLite mode"
+            >
+              {(status?.chrome_profiles?.length ? status.chrome_profiles : ["Default"]).map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => openDeepLink("chrome_settings")}
+              className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 whitespace-nowrap flex items-center gap-1"
+              title="Open Chrome Password Settings (Export/Import CSV to /Volumes/PassyncRAM)"
+            >
+              <span>Chrome</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="col-span-3 flex items-center justify-end gap-2">
           <button
             onClick={handleComputeDiff}
             disabled={loading}
-            className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium flex items-center gap-2 shadow-sm transition disabled:opacity-50"
+            className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Analyze 3-Way Diff</span>
           </button>
 
           <button
             onClick={handleApplySync}
             disabled={loading || !diff}
-            className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium flex items-center gap-2 shadow-sm transition disabled:opacity-40"
+            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1.5 shadow-sm transition disabled:opacity-40"
           >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>Apply Sync Plan</span>
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            <span>Apply Sync</span>
           </button>
         </div>
       </section>
@@ -384,7 +404,7 @@ export default function App() {
       {/* Banner Notification */}
       {banner && (
         <div
-          className={`mx-6 mt-4 px-4 py-3 rounded-lg border text-xs flex items-center justify-between ${
+          className={`mx-6 mt-4 px-4 py-3 rounded-lg border text-xs flex items-center justify-between gap-3 ${
             banner.type === "error"
               ? "bg-rose-950/60 border-rose-500/40 text-rose-200"
               : banner.type === "success"
@@ -393,9 +413,27 @@ export default function App() {
           }`}
         >
           <span>{banner.text}</span>
-          <button onClick={() => setBanner(null)} className="text-slate-400 hover:text-white ml-4">
-            ✕
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {banner.text.includes("Full Disk Access") && (
+              <>
+                <button
+                  onClick={() => openDeepLink("chrome_settings")}
+                  className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
+                >
+                  Export Chrome CSV to RAM Disk (No Mac Consent)
+                </button>
+                <button
+                  onClick={() => openDeepLink("fda")}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                >
+                  Or Grant Full Disk Access
+                </button>
+              </>
+            )}
+            <button onClick={() => setBanner(null)} className="text-slate-400 hover:text-white ml-2">
+              ✕
+            </button>
+          </div>
         </div>
       )}
 

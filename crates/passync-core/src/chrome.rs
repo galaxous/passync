@@ -189,12 +189,20 @@ impl ChromeProvider {
         // Copy SQLite file to a temporary directory in memory / temp so SQLite WAL/lock from running Chrome doesn't block us.
         let temp_dir = tempfile::tempdir().context("Failed to create temp dir for SQLite snapshot")?;
         let snapshot_path = temp_dir.path().join("login_data_snapshot.sqlite");
-        std::fs::copy(db_path, &snapshot_path).with_context(|| {
-            format!(
-                "Failed to copy Chrome database {:?} for safe reading",
-                db_path
-            )
-        })?;
+        if let Err(e) = std::fs::copy(db_path, &snapshot_path) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(anyhow!(
+                    "macOS App Management / TCC blocked direct reading of Chrome's SQLite file ({:?}). Either: (1) Export Chrome passwords to /Volumes/PassyncRAM/chrome_export.csv (Zero permissions needed!), OR (2) Enable 'passync' in System Settings -> Privacy & Security -> Full Disk Access for 0-click direct SQLite reading.",
+                    db_path
+                ));
+            }
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed to copy Chrome database {:?} for safe reading",
+                    db_path
+                )
+            });
+        }
 
         let conn = Connection::open(&snapshot_path)?;
 

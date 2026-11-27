@@ -93,6 +93,10 @@ impl EphemeralRamDisk {
         self.mount_point.join("apple_export.csv")
     }
 
+    pub fn chrome_export_csv_path(&self) -> PathBuf {
+        self.mount_point.join("chrome_export.csv")
+    }
+
     pub fn apple_import_csv_path(&self) -> PathBuf {
         self.mount_point.join("import_to_apple.csv")
     }

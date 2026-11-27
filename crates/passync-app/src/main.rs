@@ -471,15 +471,20 @@ fn compute_three_way_diff(
     let store =
         ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
 
-    // 1. Load Apple Passwords entries from RAM disk or explicit CSV path
+    // 1. Load Apple Passwords entries from RAM disk (auto-detecting any Apple CSV on /Volumes/PassyncRAM) or explicit CSV path
     let apple_csv_path = if let Some(custom) = apple_csv_override.filter(|s| !s.trim().is_empty()) {
         PathBuf::from(custom)
     } else {
         let guard = state.ramdisk.lock().unwrap();
-        guard
+        let default_path = guard
             .as_ref()
             .map(|rd| rd.apple_export_csv_path())
-            .unwrap_or_else(|| PathBuf::from("/Volumes/PassyncRAM/apple_export.csv"))
+            .unwrap_or_else(|| PathBuf::from("/Volumes/PassyncRAM/apple_export.csv"));
+        if default_path.exists() {
+            default_path
+        } else {
+            detect_csv_on_ramdisk(true).unwrap_or(default_path)
+        }
     };
 
     let apple_entries = if apple_csv_path.exists() {
@@ -488,11 +493,23 @@ fn compute_three_way_diff(
         Vec::new()
     };
 
-    // 2. Load Chrome entries directly from SQLite + macOS Keychain (or optional CSV override)
-    let chrome_entries = if let Some(custom_chrome) =
-        chrome_csv_override.filter(|s| !s.trim().is_empty())
-    {
-        ChromeProvider::read_csv_file(&PathBuf::from(custom_chrome)).map_err(|e| e.to_string())?
+    // 2. Load Chrome entries:
+    //    - First check if user specified a Chrome CSV or exported one onto /Volumes/PassyncRAM (`chrome_export.csv` or `Google Passwords.csv`)
+    //    - Otherwise read directly from Chrome SQLite + macOS Keychain
+    let auto_chrome_csv = chrome_csv_override
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let candidate = PathBuf::from("/Volumes/PassyncRAM/chrome_export.csv");
+            if candidate.exists() {
+                Some(candidate)
+            } else {
+                detect_csv_on_ramdisk(false)
+            }
+        });
+
+    let chrome_entries = if let Some(chrome_csv_path) = auto_chrome_csv.filter(|p| p.exists()) {
+        ChromeProvider::read_csv_file(&chrome_csv_path).map_err(|e| e.to_string())?
     } else {
         let profiles = ChromeProvider::discover_profiles();
         let target_prof = profiles
@@ -654,14 +671,55 @@ fn open_external_deep_link(target: String, domain: Option<String>) -> Result<(),
                 .args(["-a", "Google Chrome", &url])
                 .status()
                 .map_err(|e| e.to_string())?;
+        } else if target == "chrome_settings" {
+            std::process::Command::new("open")
+                .args(["-a", "Google Chrome", "chrome://password-manager/settings"])
+                .status()
+                .map_err(|e| e.to_string())?;
         } else if target == "ramdisk" {
             std::process::Command::new("open")
                 .arg("/Volumes/PassyncRAM")
                 .status()
                 .map_err(|e| e.to_string())?;
+        } else if target == "fda" {
+            std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                .status()
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+/// Auto-detects Apple Passwords (`Title,URL,Username,Password,Notes,OTPAuth`) or
+/// Google Chrome (`name,url,username,password,note`) CSV files dropped on `/Volumes/PassyncRAM`
+/// regardless of their filename (e.g. `Passwords.csv` or `Google Passwords.csv`).
+fn detect_csv_on_ramdisk(want_apple: bool) -> Option<PathBuf> {
+    let entries = std::fs::read_dir("/Volumes/PassyncRAM").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !fname.ends_with(".csv")
+            || fname == "import_to_apple.csv"
+            || fname == "import_to_chrome.csv"
+        {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Some(first_line) = content.lines().next() {
+                let header = first_line.trim();
+                let is_apple_header = header.starts_with("Title,URL,Username,Password");
+                let is_chrome_header = header.starts_with("name,url,username,password");
+                if want_apple && is_apple_header {
+                    return Some(path);
+                }
+                if !want_apple && is_chrome_header {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
