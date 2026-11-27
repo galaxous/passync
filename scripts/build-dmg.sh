@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "==> [1/4] Building Frontend UI (ui/dist)..."
+npm --prefix ui install
+npm --prefix ui run build
+
+echo "==> [2/4] Building Release macOS App Bundle (passync.app)..."
+cargo build --release -p passync-app
+
+APP_NAME="passync"
+VERSION="0.1.0"
+ARCH="$(uname -m)"
+STAGE_DIR="$ROOT_DIR/target/release/bundle/osx"
+DMG_DIR="$ROOT_DIR/target/release/bundle/dmg"
+APP_BUNDLE="$STAGE_DIR/${APP_NAME}.app"
+DMG_PATH="$DMG_DIR/${APP_NAME}_${VERSION}_${ARCH}.dmg"
+
+rm -rf "$APP_BUNDLE" "$DMG_PATH"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$DMG_DIR"
+
+cp "$ROOT_DIR/target/release/passync-app" "$APP_BUNDLE/Contents/MacOS/passync-app"
+cp "$ROOT_DIR/crates/passync-app/icons/icon.icns" "$APP_BUNDLE/Contents/Resources/icon.icns"
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>passync</string>
+    <key>CFBundleExecutable</key>
+    <string>passync-app</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.galaxous.passync</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>passync</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+echo "==> [3/4] Ad-Hoc / Self-Signed Code Signing (${APP_NAME}.app)..."
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+codesign --force --deep \
+  --options runtime \
+  --entitlements "$ROOT_DIR/crates/passync-app/Entitlements.plist" \
+  --identifier "com.galaxous.passync" \
+  --sign "$SIGN_IDENTITY" \
+  "$APP_BUNDLE"
+
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+
+echo "==> [4/4] Creating Drag-and-Drop .dmg Installer ($DMG_PATH)..."
+DMG_STAGING="$(mktemp -d)"
+trap 'rm -rf "$DMG_STAGING"' EXIT
+
+cp -R "$APP_BUNDLE" "$DMG_STAGING/"
+ln -s /Applications "$DMG_STAGING/Applications"
+
+hdiutil create \
+  -volname "passync" \
+  -srcfolder "$DMG_STAGING" \
+  -ov \
+  -format UDZO \
+  "$DMG_PATH"
+
+codesign --force --sign "$SIGN_IDENTITY" "$DMG_PATH"
+
+echo ""
+echo "✓ Built and signed macOS App Bundle : $APP_BUNDLE"
+echo "✓ Built Drag-and-Drop DMG Installer : $DMG_PATH"

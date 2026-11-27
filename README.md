@@ -50,6 +50,22 @@ cd ui && npm install && npm run build
 cargo run -p passync-app
 ```
 
+### Build Signed Drag-and-Drop macOS `.dmg` Installer
+```bash
+# Builds release passync.app, signs with Hardened Runtime + com.galaxous.passync identifier,
+# and creates target/release/bundle/dmg/passync_0.1.0_arm64.dmg (with /Applications symlink)
+./scripts/build-dmg.sh
+
+# Optionally sign with a custom self-signed or Apple Developer ID certificate:
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build-dmg.sh
+```
+
+> **Note for External Users Downloading from GitHub Releases (Ad-Hoc Signed Builds):**
+> If installing a build downloaded from the internet that is not notarized with a paid Apple Developer account, remove the browser download quarantine flag once after dragging `passync.app` to `/Applications`:
+> ```bash
+> xattr -cr /Applications/passync.app
+> ```
+
 ---
 
 ## License
