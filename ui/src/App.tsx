@@ -123,9 +123,20 @@ export default function App() {
       refreshStatus();
     });
 
+    const unlistenProfile = listen<string>("profile-selected", (ev) => {
+      setSelectedProfile(ev.payload);
+      refreshStatus(ev.payload);
+    });
+
+    const unlistenTriggerAnalyze = listen<boolean>("trigger-analyze-diff", () => {
+      handleComputeDiff();
+    });
+
     return () => {
       unlistenChrome.then((f) => f());
       unlistenRam.then((f) => f());
+      unlistenProfile.then((f) => f());
+      unlistenTriggerAnalyze.then((f) => f());
     };
   }, []);
 

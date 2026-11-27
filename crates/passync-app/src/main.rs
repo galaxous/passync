@@ -11,10 +11,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    Emitter, Manager, State,
+    image::Image,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    tray::{TrayIcon, TrayIconBuilder},
+    AppHandle, Emitter, Manager, State,
 };
+use tauri_plugin_autostart::ManagerExt;
 
 struct AppSessionState {
     ramdisk: Mutex<Option<EphemeralRamDisk>>,
@@ -22,6 +24,8 @@ struct AppSessionState {
     last_chrome_entries: Mutex<Vec<CredentialEntry>>,
     last_plan: Mutex<Option<MergePlan>>,
     watcher_active: Mutex<bool>,
+    active_profile: Mutex<String>,
+    tray: Mutex<Option<TrayIcon>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,8 +103,277 @@ fn default_state_db_path() -> PathBuf {
         .join("state.sqlite")
 }
 
+/// Builds a Tailscale-style structured macOS Menu Bar dropdown menu with live status headers,
+/// submenus for Chrome profiles & quick actions, checkmarks, and keyboard accelerators.
+fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let st = app.state::<AppSessionState>();
+
+    let (baseline_count, last_sync_label) = match ZeroKnowledgeStateStore::open(&default_state_db_path()) {
+        Ok(store) => {
+            let count = store.baseline_count().unwrap_or(0);
+            let ts_label = store
+                .last_sync_timestamp()
+                .ok()
+                .flatten()
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| format!("Last Sync: {}", dt.format("%Y-%m-%d %H:%M")))
+                .unwrap_or_else(|| "Last Sync: Never (Baseline Empty)".to_string());
+            (count, ts_label)
+        }
+        Err(_) => (0, "Last Sync: Initializing...".to_string()),
+    };
+
+    let watcher_active = *st.watcher_active.lock().unwrap();
+    let ramdisk_mounted = st.ramdisk.lock().unwrap().is_some();
+    let active_prof = st.active_profile.lock().unwrap().clone();
+
+    let pending_changes = st
+        .last_plan
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| {
+            p.summary.add_to_chrome_count
+                + p.summary.add_to_apple_count
+                + p.summary.update_chrome_count
+                + p.summary.update_apple_count
+                + p.summary.delete_from_chrome_count
+                + p.summary.delete_from_apple_count
+                + p.summary.conflict_count
+        })
+        .unwrap_or(0);
+
+    // 1. Header section (like Tailscale: "passync / Connected & Watching")
+    let status_header_text = if pending_changes > 0 {
+        format!("passync — {} Pending Change(s)", pending_changes)
+    } else if watcher_active {
+        "passync — Active (FSEvents Watching)".to_string()
+    } else {
+        "passync — Ready (Zero-Disk Mode)".to_string()
+    };
+    let header_item = MenuItem::with_id(app, "header_status", &status_header_text, false, None::<&str>)?;
+    let subheader_item = MenuItem::with_id(
+        app,
+        "subheader_sync",
+        &format!("{} • {} Tracked Hashes", last_sync_label, baseline_count),
+        false,
+        None::<&str>,
+    )?;
+
+    let sep1 = PredefinedMenuItem::separator(app)?;
+
+    // 2. Primary Action: Quick Sync & Visual Diff
+    let open_diff_item = MenuItem::with_id(
+        app,
+        "open",
+        "Open Visual Diff & Merge Review...",
+        true,
+        Some("CmdOrCtrl+O"),
+    )?;
+    let analyze_now_item = MenuItem::with_id(
+        app,
+        "analyze_now",
+        "Analyze 3-Way Diff Now",
+        true,
+        Some("CmdOrCtrl+R"),
+    )?;
+
+    let sep2 = PredefinedMenuItem::separator(app)?;
+
+    // 3. Ephemeral RAM Disk Section (Checkbox / Toggle indicator like Tailscale's switch)
+    let ramdisk_status_item = CheckMenuItem::with_id(
+        app,
+        "toggle_ramdisk",
+        if ramdisk_mounted {
+            "Ephemeral RAM Disk: Mounted (/Volumes/PassyncRAM)"
+        } else {
+            "Mount Ephemeral RAM Disk (16 MB RAM)"
+        },
+        true,
+        ramdisk_mounted,
+        Some("CmdOrCtrl+M"),
+    )?;
+
+    // 4. Submenu: Chrome Profiles (`Chrome Profile: Default  >`)
+    let discovered_profiles = ChromeProvider::discover_profiles();
+    let profile_names: Vec<String> = if discovered_profiles.is_empty() {
+        vec!["Default".to_string()]
+    } else {
+        discovered_profiles.into_iter().map(|p| p.profile_name).collect()
+    };
+
+    let profiles_submenu = Submenu::with_id(
+        app,
+        "submenu_profiles",
+        &format!("Chrome Profile ({})", active_prof),
+        true,
+    )?;
+    for p_name in &profile_names {
+        let chk = CheckMenuItem::with_id(
+            app,
+            &format!("select_profile:{}", p_name),
+            p_name,
+            true,
+            p_name == &active_prof,
+            None::<&str>,
+        )?;
+        profiles_submenu.append(&chk)?;
+    }
+
+    // 5. Submenu: Password Managers & Volumes (`Password Managers  >`)
+    let managers_submenu = Submenu::with_id(
+        app,
+        "submenu_managers",
+        "Password Managers & Volumes",
+        true,
+    )?;
+    let open_apple_item = MenuItem::with_id(
+        app,
+        "open_apple",
+        "Open Apple Passwords (iCloud Keychain)...",
+        true,
+        None::<&str>,
+    )?;
+    let open_chrome_item = MenuItem::with_id(
+        app,
+        "open_chrome",
+        "Open Google Chrome Password Manager...",
+        true,
+        None::<&str>,
+    )?;
+    let open_ramdisk_finder = MenuItem::with_id(
+        app,
+        "open_ramdisk_finder",
+        "Open /Volumes/PassyncRAM in Finder",
+        ramdisk_mounted,
+        None::<&str>,
+    )?;
+    managers_submenu.append(&open_apple_item)?;
+    managers_submenu.append(&open_chrome_item)?;
+    managers_submenu.append(&PredefinedMenuItem::separator(app)?)?;
+    managers_submenu.append(&open_ramdisk_finder)?;
+
+    let sep3 = PredefinedMenuItem::separator(app)?;
+
+    // 6. Preferences / Autostart & Version Info
+    let autostart_enabled = app
+        .autolaunch()
+        .is_enabled()
+        .unwrap_or(false);
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "toggle_autostart",
+        "Launch passync at Login",
+        true,
+        autostart_enabled,
+        None::<&str>,
+    )?;
+
+    let version_item = MenuItem::with_id(
+        app,
+        "version_info",
+        "Version 0.1.0 • Zero-Knowledge BLAKE3 Engine",
+        false,
+        None::<&str>,
+    )?;
+
+    let sep4 = PredefinedMenuItem::separator(app)?;
+
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        "Quit passync",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+
+    Menu::with_items(
+        app,
+        &[
+            &header_item,
+            &subheader_item,
+            &sep1,
+            &open_diff_item,
+            &analyze_now_item,
+            &sep2,
+            &ramdisk_status_item,
+            &profiles_submenu,
+            &managers_submenu,
+            &sep3,
+            &autostart_item,
+            &version_item,
+            &sep4,
+            &quit_item,
+        ],
+    )
+}
+
+fn build_tray_template_image() -> Image<'static> {
+    let size: u32 = 44;
+    let cx = size as f64 / 2.0;
+    let cy = size as f64 / 2.0;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f64 + 0.5 - cx;
+            let py = y as f64 + 0.5 - cy;
+            let mut alpha: f64 = 0.0;
+
+            // 1. Sleek rounded shield contour
+            if (-16.5..=16.5).contains(&py) {
+                let t = ((py + 15.0) / 30.0).max(0.0);
+                let half_w = 13.5 * (1.0 - 0.55 * t.powf(1.7));
+                let mut dist_border = if py < -11.0 {
+                    let dy_top = py + 11.0;
+                    ((px * 0.85).hypot(dy_top) - 11.5).abs()
+                } else {
+                    (px.abs() - half_w).abs()
+                };
+                if py > 11.0 && px.abs() <= half_w + 1.5 {
+                    let dist_tip = ((15.8 - py) - px.abs() * 0.9).abs();
+                    dist_border = dist_border.min(dist_tip);
+                }
+                if px.abs() <= half_w + 2.0 {
+                    let ring_a = (2.1 - dist_border).clamp(0.0, 1.0);
+                    alpha = alpha.max(ring_a);
+                }
+            }
+
+            // 2. Inner key + sync teeth motif
+            let d_ring = (px.hypot(py + 3.5) - 4.0).abs();
+            if d_ring < 1.8 {
+                alpha = alpha.max((1.8 - d_ring).clamp(0.0, 1.0));
+            }
+            if (0.5..=8.5).contains(&py) && px.abs() <= 1.8 {
+                alpha = alpha.max((1.8 - px.abs()).clamp(0.0, 1.0));
+            }
+            if ((3.2..=5.0).contains(&py) || (6.5..=8.3).contains(&py)) && (0.0..=5.2).contains(&px)
+            {
+                alpha = alpha.max(1.0);
+            }
+
+            let a_byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba.extend_from_slice(&[255, 255, 255, a_byte]);
+        }
+    }
+
+    Image::new_owned(rgba, size, size)
+}
+
+fn refresh_tray_menu(app: &AppHandle) {
+    if let Ok(new_menu) = build_tailscale_style_tray_menu(app) {
+        let st = app.state::<AppSessionState>();
+        let guard = st.tray.lock().unwrap();
+        if let Some(tray) = guard.as_ref() {
+            let _ = tray.set_menu(Some(new_menu));
+        }
+    }
+}
+
 #[tauri::command]
 fn get_app_status(
+    app: AppHandle,
     state: State<'_, AppSessionState>,
     profile: Option<String>,
 ) -> Result<AppStatusDto, String> {
@@ -115,9 +388,12 @@ fn get_app_status(
 
     let profiles = ChromeProvider::discover_profiles();
     let profile_names: Vec<String> = profiles.iter().map(|p| p.profile_name.clone()).collect();
-    let active_profile = profile
-        .or_else(|| profile_names.first().cloned())
-        .unwrap_or_else(|| "Default".to_string());
+    let active_profile = if let Some(p) = profile {
+        *state.active_profile.lock().unwrap() = p.clone();
+        p
+    } else {
+        state.active_profile.lock().unwrap().clone()
+    };
 
     let guard = state.ramdisk.lock().unwrap();
     let (ramdisk_mounted, ramdisk_path, apple_export_expected_path, apple_export_detected) =
@@ -134,8 +410,10 @@ fn get_app_status(
             }
             None => (false, None, None, false),
         };
+    drop(guard);
 
     let watcher_active = *state.watcher_active.lock().unwrap();
+    refresh_tray_menu(&app);
 
     Ok(AppStatusDto {
         baseline_count,
@@ -153,6 +431,7 @@ fn get_app_status(
 
 #[tauri::command]
 fn mount_ramdisk_session(
+    app: AppHandle,
     state: State<'_, AppSessionState>,
     profile: Option<String>,
 ) -> Result<AppStatusDto, String> {
@@ -163,11 +442,12 @@ fn mount_ramdisk_session(
             *guard = Some(rd);
         }
     }
-    get_app_status(state, profile)
+    get_app_status(app, state, profile)
 }
 
 #[tauri::command]
 fn unmount_ramdisk_session(
+    app: AppHandle,
     state: State<'_, AppSessionState>,
     profile: Option<String>,
 ) -> Result<AppStatusDto, String> {
@@ -177,11 +457,12 @@ fn unmount_ramdisk_session(
             rd.zeroize_and_unmount().map_err(|e| e.to_string())?;
         }
     }
-    get_app_status(state, profile)
+    get_app_status(app, state, profile)
 }
 
 #[tauri::command]
 fn compute_three_way_diff(
+    app: AppHandle,
     state: State<'_, AppSessionState>,
     profile: String,
     apple_csv_override: Option<String>,
@@ -195,10 +476,10 @@ fn compute_three_way_diff(
         PathBuf::from(custom)
     } else {
         let guard = state.ramdisk.lock().unwrap();
-        let rd = guard.as_ref().ok_or_else(|| {
-            "RAM disk is not mounted. Click 'Mount Ephemeral RAM Disk' or specify an Apple Passwords CSV path.".to_string()
-        })?;
-        rd.apple_export_csv_path()
+        guard
+            .as_ref()
+            .map(|rd| rd.apple_export_csv_path())
+            .unwrap_or_else(|| PathBuf::from("/Volumes/PassyncRAM/apple_export.csv"))
     };
 
     let apple_entries = if apple_csv_path.exists() {
@@ -217,7 +498,7 @@ fn compute_three_way_diff(
         let target_prof = profiles
             .into_iter()
             .find(|p| p.profile_name == profile)
-            .ok_or_else(|| format!("Chrome profile '{}' not found", profile))?;
+            .ok_or_else(|| format!("Chrome profile '{}' not found in ~/Library/Application Support/Google/Chrome", profile))?;
         let aes_key = ChromeProvider::get_macos_chrome_key().map_err(|e| e.to_string())?;
         ChromeProvider::read_profile_entries(&target_prof, &aes_key).map_err(|e| e.to_string())?
     };
@@ -240,6 +521,8 @@ fn compute_three_way_diff(
     *state.last_chrome_entries.lock().unwrap() = chrome_entries;
     *state.last_plan.lock().unwrap() = Some(plan);
 
+    refresh_tray_menu(&app);
+
     Ok(UiDiffResponseDto {
         summary,
         items,
@@ -250,6 +533,7 @@ fn compute_three_way_diff(
 
 #[tauri::command]
 fn apply_sync_plan(
+    app: AppHandle,
     state: State<'_, AppSessionState>,
     req: ApplySyncRequestDto,
 ) -> Result<ApplySyncResultDto, String> {
@@ -341,6 +625,8 @@ fn apply_sync_plan(
             rd.zeroize_and_unmount().map_err(|e| e.to_string())?;
         }
     }
+
+    refresh_tray_menu(&app);
 
     Ok(ApplySyncResultDto {
         apple_import_csv_path,
@@ -573,57 +859,17 @@ fn main() {
             last_chrome_entries: Mutex::new(Vec::new()),
             last_plan: Mutex::new(None),
             watcher_active: Mutex::new(false),
+            active_profile: Mutex::new("Default".to_string()),
+            tray: Mutex::new(None),
+        })
+        .on_window_event(|window, event| {
+            // Keep app alive in the macOS Menu Bar when closing the window
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
         })
         .setup(|app| {
-            // Set up macOS Menu Bar Tray Icon
-            let open_item = MenuItem::with_id(app, "open", "Open passync Diff Review", true, None::<&str>)?;
-            let mount_item = MenuItem::with_id(app, "mount", "Mount Ephemeral RAM Disk", true, None::<&str>)?;
-            let unmount_item = MenuItem::with_id(app, "unmount", "Zeroize & Unmount RAM Disk", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit passync", true, None::<&str>)?;
-
-            let menu = Menu::with_items(app, &[&open_item, &mount_item, &unmount_item, &quit_item])?;
-
-            let _tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .title("passync")
-                .tooltip("passync — 3-Way Password Manager Sync")
-                .on_menu_event(|app_handle, event| match event.id.as_ref() {
-                    "open" => {
-                        if let Some(w) = app_handle.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
-                    "mount" => {
-                        let st = app_handle.state::<AppSessionState>();
-                        let mut guard = st.ramdisk.lock().unwrap();
-                        if guard.is_none() {
-                            if let Ok(rd) = EphemeralRamDisk::mount_default() {
-                                *guard = Some(rd);
-                            }
-                        }
-                        let _ = app_handle.emit("ramdisk-changed", true);
-                    }
-                    "unmount" => {
-                        let st = app_handle.state::<AppSessionState>();
-                        let mut guard = st.ramdisk.lock().unwrap();
-                        if let Some(mut rd) = guard.take() {
-                            let _ = rd.zeroize_and_unmount();
-                        }
-                        let _ = app_handle.emit("ramdisk-changed", false);
-                    }
-                    "quit" => {
-                        let st = app_handle.state::<AppSessionState>();
-                        let mut guard = st.ramdisk.lock().unwrap();
-                        if let Some(mut rd) = guard.take() {
-                            let _ = rd.zeroize_and_unmount();
-                        }
-                        app_handle.exit(0);
-                    }
-                    _ => {}
-                })
-                .build(app)?;
-
             // Start real-time FSEvents watcher on Chrome SQLite databases (replaces cron job)
             let handle = app.handle().clone();
             if let Ok(watcher) = passync_core::ChromeWatcher::start(
@@ -633,13 +879,83 @@ fn main() {
                         "chrome-db-changed",
                         changed_path.to_string_lossy().to_string(),
                     );
+                    refresh_tray_menu(&handle);
                 },
             ) {
                 let st = app.state::<AppSessionState>();
                 *st.watcher_active.lock().unwrap() = !watcher.watched_paths.is_empty();
-                // Keep watcher alive for the lifetime of the app
                 Box::leak(Box::new(watcher));
             }
+
+            let menu = build_tailscale_style_tray_menu(app.handle())?;
+            let tray_icon_image = build_tray_template_image();
+
+            let tray = TrayIconBuilder::new()
+                .icon(tray_icon_image)
+                .icon_as_template(true)
+                .menu(&menu)
+                .show_menu_on_left_click(true)
+                .tooltip("passync — 3-Way Password Manager Sync")
+                .on_menu_event(|app_handle, event| {
+                    let id = event.id.as_ref();
+                    if id == "open" {
+                        if let Some(w) = app_handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    } else if id == "analyze_now" {
+                        if let Some(w) = app_handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                        let _ = app_handle.emit("trigger-analyze-diff", true);
+                    } else if id == "toggle_ramdisk" {
+                        let st = app_handle.state::<AppSessionState>();
+                        let mut guard = st.ramdisk.lock().unwrap();
+                        let now_mounted = if let Some(mut rd) = guard.take() {
+                            let _ = rd.zeroize_and_unmount();
+                            false
+                        } else if let Ok(rd) = EphemeralRamDisk::mount_default() {
+                            *guard = Some(rd);
+                            true
+                        } else {
+                            false
+                        };
+                        drop(guard);
+                        let _ = app_handle.emit("ramdisk-changed", now_mounted);
+                        refresh_tray_menu(app_handle);
+                    } else if let Some(prof_name) = id.strip_prefix("select_profile:") {
+                        let st = app_handle.state::<AppSessionState>();
+                        *st.active_profile.lock().unwrap() = prof_name.to_string();
+                        let _ = app_handle.emit("profile-selected", prof_name.to_string());
+                        refresh_tray_menu(app_handle);
+                    } else if id == "open_apple" {
+                        let _ = open_external_deep_link("apple".to_string(), None);
+                    } else if id == "open_chrome" {
+                        let _ = open_external_deep_link("chrome".to_string(), None);
+                    } else if id == "open_ramdisk_finder" {
+                        let _ = open_external_deep_link("ramdisk".to_string(), None);
+                    } else if id == "toggle_autostart" {
+                        let al = app_handle.autolaunch();
+                        if al.is_enabled().unwrap_or(false) {
+                            let _ = al.disable();
+                        } else {
+                            let _ = al.enable();
+                        }
+                        refresh_tray_menu(app_handle);
+                    } else if id == "quit" {
+                        let st = app_handle.state::<AppSessionState>();
+                        let mut guard = st.ramdisk.lock().unwrap();
+                        if let Some(mut rd) = guard.take() {
+                            let _ = rd.zeroize_and_unmount();
+                        }
+                        app_handle.exit(0);
+                    }
+                })
+                .build(app)?;
+
+            let st = app.state::<AppSessionState>();
+            *st.tray.lock().unwrap() = Some(tray);
 
             Ok(())
         })
