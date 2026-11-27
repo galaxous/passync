@@ -68,8 +68,19 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> [3/4] Ad-Hoc / Self-Signed Code Signing (${APP_NAME}.app)..."
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+echo "==> [3/4] Code Signing (${APP_NAME}.app)..."
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  SIGN_IDENTITY="$CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"Passync Developer"'; then
+  SIGN_IDENTITY="Passync Developer"
+else
+  SIGN_IDENTITY="-"
+fi
+echo "    Using signing identity: $SIGN_IDENTITY"
+
+# Strip any macOS FinderInfo / provenance xattrs before codesign (required for X.509 certificates)
+xattr -cr "$APP_BUNDLE"
+
 codesign --force --deep \
   --options runtime \
   --entitlements "$ROOT_DIR/crates/passync-app/Entitlements.plist" \

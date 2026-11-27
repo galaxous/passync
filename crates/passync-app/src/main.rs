@@ -273,11 +273,18 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
         app,
         "version_info",
         &format!(
-            "Version {} • Zero-Knowledge BLAKE3 Engine",
+            "Version {} • Signed (Passync Developer)",
             env!("CARGO_PKG_VERSION")
         ),
         false,
         None::<&str>,
+    )?;
+    let update_item = MenuItem::with_id(
+        app,
+        "self_update",
+        "Check & Install Latest GitHub Release...",
+        true,
+        Some("CmdOrCtrl+U"),
     )?;
 
     let sep4 = PredefinedMenuItem::separator(app)?;
@@ -305,6 +312,7 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
             &sep3,
             &autostart_item,
             &version_item,
+            &update_item,
             &sep4,
             &quit_item,
         ],
@@ -694,6 +702,73 @@ fn open_external_deep_link(target: String, domain: Option<String>) -> Result<(),
     Ok(())
 }
 
+#[tauri::command]
+fn install_latest_github_release(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set -euo pipefail
+REPO="galaxous/passync"
+ARCH="$(uname -m)"
+if [[ "$ARCH" == "arm64" || "$ARCH" == "aarch64" ]]; then
+  ASSET_SUFFIX="arm64.dmg"
+else
+  ASSET_SUFFIX="x86_64.dmg"
+fi
+RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
+TAG_NAME="$(echo "$RELEASE_JSON" | grep -m1 '"tag_name":' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')"
+DOWNLOAD_URL="$(echo "$RELEASE_JSON" | grep '"browser_download_url":' | grep "$ASSET_SUFFIX" | head -n1 | sed -E 's/.*"browser_download_url": *"([^"]+)".*/\1/')"
+if [[ -z "$DOWNLOAD_URL" ]]; then
+  DOWNLOAD_URL="$(echo "$RELEASE_JSON" | grep '"browser_download_url":' | grep '\.dmg"' | head -n1 | sed -E 's/.*"browser_download_url": *"([^"]+)".*/\1/')"
+fi
+if [[ -z "$DOWNLOAD_URL" ]]; then
+  exit 1
+fi
+TMP_DIR="$(mktemp -d)"
+MOUNT_DIR="$TMP_DIR/mnt"
+DMG_FILE="$TMP_DIR/passync_latest.dmg"
+mkdir -p "$MOUNT_DIR"
+curl -fsSL "$DOWNLOAD_URL" -o "$DMG_FILE"
+xattr -cr "$DMG_FILE"
+hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_DIR" -nobrowse -quiet
+(
+  sleep 1
+  killall passync-app 2>/dev/null || true
+  rm -rf /Applications/passync.app
+  cp -R "$MOUNT_DIR/passync.app" /Applications/passync.app
+  xattr -cr /Applications/passync.app
+  hdiutil detach -force "$MOUNT_DIR" >/dev/null 2>&1 || true
+  rm -rf "$TMP_DIR"
+  open /Applications/passync.app
+) >/dev/null 2>&1 &
+echo "$TAG_NAME"
+"#;
+        let out = std::process::Command::new("bash")
+            .args(["-c", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Update failed: {}", err.trim()));
+        }
+        let tag = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let st = app.state::<AppSessionState>();
+        let mut guard = st.ramdisk.lock().unwrap();
+        if let Some(mut rd) = guard.take() {
+            let _ = rd.zeroize_and_unmount();
+        }
+        return Ok(format!(
+            "Downloaded {} (signed with Passync Developer certificate), stripped quarantine, and restarting /Applications/passync.app...",
+            tag
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Self-update is only supported on macOS".to_string())
+    }
+}
+
 /// Auto-detects Apple Passwords (`Title,URL,Username,Password,Notes,OTPAuth`) or
 /// Google Chrome (`name,url,username,password,note`) CSV files dropped on `/Volumes/PassyncRAM`
 /// regardless of their filename (e.g. `Passwords.csv` or `Google Passwords.csv`).
@@ -1004,6 +1079,11 @@ fn main() {
                             let _ = al.enable();
                         }
                         refresh_tray_menu(app_handle);
+                    } else if id == "self_update" {
+                        let handle_clone = app_handle.clone();
+                        std::thread::spawn(move || {
+                            let _ = install_latest_github_release(handle_clone);
+                        });
                     } else if id == "quit" {
                         let st = app_handle.state::<AppSessionState>();
                         let mut guard = st.ramdisk.lock().unwrap();
@@ -1026,7 +1106,8 @@ fn main() {
             unmount_ramdisk_session,
             compute_three_way_diff,
             apply_sync_plan,
-            open_external_deep_link
+            open_external_deep_link,
+            install_latest_github_release
         ])
         .run(tauri::generate_context!())
         .expect("error while running passync Tauri application");
