@@ -355,6 +355,13 @@ export default function App() {
 
   const toggleRowSkip = (id: string) => {
     setSkippedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+    if (stagedResult) {
+      setStagedResult(null);
+      setBanner({
+        type: "info",
+        text: "Selection changed — click 'Stage Sync' again to regenerate delta CSVs for your updated selection.",
+      });
+    }
   };
 
   const preferAllConflicts = (side: "apple" | "chrome") => {
@@ -366,6 +373,13 @@ export default function App() {
       }
     }
     setConflictChoices(next);
+    if (stagedResult) {
+      setStagedResult(null);
+      setBanner({
+        type: "info",
+        text: "Conflict resolution changed — click 'Stage Sync' again to regenerate delta CSVs.",
+      });
+    }
   };
 
   const filteredItems = useMemo(() => {
@@ -413,10 +427,22 @@ export default function App() {
       }
     }
     setSkippedIds(next);
+    if (stagedResult) {
+      setStagedResult(null);
+      setBanner({
+        type: "info",
+        text: "Selection changed — click 'Stage Sync' again to regenerate delta CSVs for your updated selection.",
+      });
+    }
   };
 
+  const totalActionableCount = useMemo(
+    () => (diff?.items || []).filter((i) => i.action_type !== "in_sync").length,
+    [diff]
+  );
+
   // Compute current active step (1..4) for the Guided Stepper
-  const currentStep = stagedResult || status?.has_staged_commit
+  const currentStep = stagedResult
     ? 4
     : diff
     ? 3
@@ -425,6 +451,7 @@ export default function App() {
     : 1;
 
   const skippedCount = Object.values(skippedIds).filter(Boolean).length;
+  const selectedActionableCount = Math.max(0, totalActionableCount - skippedCount);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
@@ -648,7 +675,7 @@ export default function App() {
 
           <button
             onClick={handleStageSync}
-            disabled={loading || !diff || !!diff.empty_side_blocked}
+            disabled={loading || !diff || !!diff.empty_side_blocked || (totalActionableCount > 0 && selectedActionableCount === 0)}
             className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1.5 shadow-sm transition disabled:opacity-40"
             title={
               diff?.empty_side_blocked
@@ -657,7 +684,11 @@ export default function App() {
             }
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Stage Sync</span>
+            <span>
+              {diff && totalActionableCount > 0
+                ? `Stage Sync (${selectedActionableCount})`
+                : "Stage Sync"}
+            </span>
           </button>
         </div>
       </section>
@@ -1088,9 +1119,10 @@ export default function App() {
                           {item.action_type === "conflict" && (
                             <div className="inline-flex rounded-lg border border-slate-700 overflow-hidden">
                               <button
-                                onClick={() =>
-                                  setConflictChoices((p) => ({ ...p, [item.id]: "apple" }))
-                                }
+                                onClick={() => {
+                                  setConflictChoices((p) => ({ ...p, [item.id]: "apple" }));
+                                  if (stagedResult) setStagedResult(null);
+                                }}
                                 className={`px-2 py-1 text-[11px] font-medium ${
                                   conflictChoices[item.id] === "apple"
                                     ? "bg-emerald-600 text-white"
@@ -1100,9 +1132,10 @@ export default function App() {
                                 Keep iCloud
                               </button>
                               <button
-                                onClick={() =>
-                                  setConflictChoices((p) => ({ ...p, [item.id]: "chrome" }))
-                                }
+                                onClick={() => {
+                                  setConflictChoices((p) => ({ ...p, [item.id]: "chrome" }));
+                                  if (stagedResult) setStagedResult(null);
+                                }}
                                 className={`px-2 py-1 text-[11px] font-medium ${
                                   conflictChoices[item.id] === "chrome"
                                     ? "bg-sky-600 text-white"
