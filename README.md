@@ -25,7 +25,24 @@
 
 ## Quick Start
 
-### Prerequisites
+### Option 1: One-Line Install & Update (Recommended — Zero Quarantine / Preserves macOS Permissions)
+Installs or updates the latest GitHub Release (`passync.app`) directly into `/Applications/passync.app`, strips browser quarantine flags, and preserves all your macOS Full Disk Access / App Data / Keychain permissions across updates:
+```bash
+curl -fsSL https://raw.githubusercontent.com/galaxous/passync/main/scripts/update.sh | bash
+```
+*(Once installed, you can also update anytime with 1 click directly from the Menu Bar icon: **`Check & Install Latest GitHub Release... (⌘U)`**)*
+
+### Option 2: First-Time macOS Permission Setup (For 0-Click Direct Chrome SQLite Reading)
+`passync` supports **two modes** for reading Google Chrome passwords:
+1. **Zero-Permission RAM Disk CSV Mode:** Click **`Mount Ephemeral RAM Disk`** in `passync` and export your Apple Passwords and Chrome CSVs into `/Volumes/PassyncRAM`. `passync` auto-detects both files in RAM without needing any macOS privacy toggles.
+2. **0-Click Direct Chrome SQLite Mode:** To let `passync` read `~/Library/Application Support/Google/Chrome/Default/Login Data` directly in the background without exporting CSVs:
+   - Make sure you run `passync` from **`/Applications/passync.app`** (do **not** launch it directly from inside the mounted `.dmg` window).
+   - Open **System Settings → Privacy & Security → Full Disk Access**, click **`+`**, and add **`/Applications/passync.app`**.
+   - Click **`Analyze 3-Way Diff`** in `passync`. When macOS prompts *"passync would like to access data from other apps"*, click **"Allow"**, and when Keychain prompts for `"Chrome Safe Storage"`, click **"Always Allow"**.
+   - Because all releases (`v0.4.0+`) are signed with a persistent **`Passync Developer`** X.509 certificate in GitHub Actions, your permissions are permanently preserved across future version updates!
+   - *(Troubleshooting: If you accidentally clicked "Don't Allow" on the macOS App Data prompt, reset the prompt with: `tccutil reset SystemPolicyAppData com.galaxous.passync && tccutil reset SystemPolicyAppDataDetailed com.galaxous.passync`)*
+
+### Prerequisites (Building from Source)
 - macOS 13+ (Ventura, Sonoma, Sequoia, or newer)
 - Rust toolchain (`cargo`, `rustc`)
 - Node.js 20+ (for building the Tauri frontend in `ui/`)
