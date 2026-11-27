@@ -272,7 +272,10 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
     let version_item = MenuItem::with_id(
         app,
         "version_info",
-        "Version 0.1.0 • Zero-Knowledge BLAKE3 Engine",
+        &format!(
+            "Version {} • Zero-Knowledge BLAKE3 Engine",
+            env!("CARGO_PKG_VERSION")
+        ),
         false,
         None::<&str>,
     )?;
