@@ -85,6 +85,18 @@ hdiutil create \
 
 codesign --force --sign "$SIGN_IDENTITY" "$DMG_PATH"
 
+if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+  echo "==> [5/5] Submitting DMG to Apple Notary Service (Notarization & Stapling)..."
+  xcrun notarytool submit "$DMG_PATH" \
+    --apple-id "$APPLE_ID" \
+    --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+    --team-id "$APPLE_TEAM_ID" \
+    --wait
+  xcrun stapler staple "$DMG_PATH"
+  xcrun stapler validate "$DMG_PATH"
+  echo "✓ Apple Notarization & Stapling complete!"
+fi
+
 echo ""
 echo "✓ Built and signed macOS App Bundle : $APP_BUNDLE"
 echo "✓ Built Drag-and-Drop DMG Installer : $DMG_PATH"

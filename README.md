@@ -52,12 +52,24 @@ cargo run -p passync-app
 
 ### Build Signed Drag-and-Drop macOS `.dmg` Installer
 ```bash
-# Builds release passync.app, signs with Hardened Runtime + com.galaxous.passync identifier,
+# 1. Default (Ad-Hoc / Self-Signed Hardened Runtime):
+# Builds release passync.app, signs with com.galaxous.passync identifier,
 # and creates target/release/bundle/dmg/passync_0.1.0_arm64.dmg (with /Applications symlink)
 ./scripts/build-dmg.sh
 
-# Optionally sign with a custom self-signed or Apple Developer ID certificate:
+# 2. When you open an Apple Developer Account (Code Signing Only):
+# List your installed certificates first:
+security find-identity -v -p codesigning
+
+# Build & sign with your Developer ID Application certificate:
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build-dmg.sh
+
+# 3. Full Apple Developer Signing + Gatekeeper Notarization & Stapling:
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+APPLE_ID="your-apple-id@example.com" \
+APPLE_TEAM_ID="YOURTEAMID" \
+APPLE_APP_SPECIFIC_PASSWORD="xxxx-xxxx-xxxx-xxxx" \
+./scripts/build-dmg.sh
 ```
 
 > **Note for External Users Downloading from GitHub Releases (Ad-Hoc Signed Builds):**
