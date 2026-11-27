@@ -1,4 +1,5 @@
-use crate::model::CredentialEntry;
+use crate::model::{CredentialEntry, ProviderSource};
+use crate::provider::{PasswordProvider, ProviderCapabilities};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -118,5 +119,40 @@ impl ApplePasswordsProvider {
             .status()
             .context("Failed to launch Apple Passwords settings")?;
         Ok(())
+    }
+}
+
+impl PasswordProvider for ApplePasswordsProvider {
+    fn id(&self) -> &'static str {
+        "apple-passwords"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Apple Passwords (iCloud Keychain)"
+    }
+
+    fn source(&self) -> ProviderSource {
+        ProviderSource::Apple
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_direct_read: false,
+            supports_direct_delete: false,
+            supports_native_totp: true,
+            supports_deep_link: true,
+        }
+    }
+
+    fn read_csv(&self, path: &Path) -> Result<Vec<CredentialEntry>> {
+        Self::read_csv_file(path)
+    }
+
+    fn write_csv(&self, path: &Path, entries: &[CredentialEntry]) -> Result<()> {
+        Self::write_csv_file(path, entries)
+    }
+
+    fn deep_link(&self, domain: Option<&str>) -> String {
+        Self::deep_link_url(domain)
     }
 }

@@ -1,9 +1,10 @@
 use passync_core::{
     ApplePasswordsProvider, ChromeProvider, ConflictReason, CredentialEntry, EntryKey,
-    EphemeralRamDisk, MergeAction, ProviderSource, ThreeWayMerger, ZeroKnowledgeStateStore,
+    EphemeralRamDisk, MergeAction, PasswordProvider, ProviderSource, RamDiskWatcher,
+    ResolveOptions, ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use rusqlite::{params, Connection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn test_hmac_key() -> [u8; 32] {
     [0x42u8; 32]
@@ -276,15 +277,156 @@ fn test_chrome_v10_encryption_sqlite_read_and_direct_delete() {
         Some("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP")
     );
 
-    // 2. Test Option B direct SQLite deletion for `old-site.org`
+    // 2. Test Option B direct SQLite deletion for `old-site.org` (with automatic pre-delete backup)
+    let backup_dir = temp.path().join("backups");
     let key_to_delete = EntryKey::from_url_and_username("https://old-site.org", "bob");
-    let deleted_rows =
-        ChromeProvider::delete_entries_from_sqlite(&db_path, &[key_to_delete]).unwrap();
+    let (deleted_rows, backup_path) = ChromeProvider::delete_entries_from_sqlite_with_backup(
+        &db_path,
+        &[key_to_delete],
+        &backup_dir,
+    )
+    .unwrap();
     assert_eq!(deleted_rows, 1);
+    assert!(backup_path.as_ref().map(|p| p.exists()).unwrap_or(false));
 
     let remaining = ChromeProvider::read_sqlite_db(&db_path, &aes_key).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].username, "alice@example.com");
+}
+
+#[test]
+fn test_duplicate_detection_and_rich_metadata_merge() {
+    let store = ZeroKnowledgeStateStore::open_in_memory(test_hmac_key()).unwrap();
+
+    let apple_entries = vec![
+        make_entry("GitHub Old", "https://github.com", "oguz", "old_pw", "", None),
+        make_entry(
+            "GitHub New",
+            "https://www.github.com/login",
+            "oguz",
+            "new_pw",
+            "2FA backup",
+            Some("otpauth://totp/GitHub:oguz?secret=ABCDEF"),
+        ),
+    ];
+
+    let plan = ThreeWayMerger::compute_plan(&apple_entries, &[], &store).unwrap();
+    assert_eq!(plan.duplicates.len(), 1);
+    assert_eq!(plan.summary.duplicate_warning_count, 1);
+    assert_eq!(plan.duplicates[0].source, ProviderSource::Apple);
+    assert_eq!(plan.duplicates[0].occurrences, 2);
+    assert!(plan.duplicates[0].passwords_differ);
+
+    // Richer entry (with TOTP + notes) should be selected for AddToChrome
+    let add_action = plan
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            MergeAction::AddToChrome { apple_entry, .. } => Some(apple_entry),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(add_action.password(), "new_pw");
+    assert!(add_action.otp_auth().is_some());
+}
+
+#[test]
+fn test_empty_side_safeguard_blocks_accidental_mass_deletion() {
+    let mut store = ZeroKnowledgeStateStore::open_in_memory(test_hmac_key()).unwrap();
+    let e1 = make_entry("Site1", "https://site1.com", "u1", "pw1", "", None);
+    let e2 = make_entry("Site2", "https://site2.com", "u2", "pw2", "", None);
+    store.replace_baseline(&[e1.clone(), e2.clone()]).unwrap();
+
+    // Apple side is empty (user forgot to export Apple CSV) while baseline has 2 accounts
+    let plan = ThreeWayMerger::compute_plan(&[], &[e1, e2], &store).unwrap();
+    assert!(plan.empty_side_blocked.is_some());
+    assert!(plan
+        .empty_side_blocked
+        .as_deref()
+        .unwrap()
+        .contains("Apple Passwords loaded 0 entries"));
+}
+
+#[test]
+fn test_selective_per_row_skip_preserves_baseline_and_omits_delta() {
+    let mut store = ZeroKnowledgeStateStore::open_in_memory(test_hmac_key()).unwrap();
+    let base_entry = make_entry("KeepMe", "https://keepme.com", "alice", "pw_v1", "", None);
+    store.replace_baseline(&[base_entry.clone()]).unwrap();
+
+    // Chrome deleted `keepme.com`, and Apple added `newsite.com`
+    let apple_current = vec![
+        base_entry.clone(),
+        make_entry("NewSite", "https://newsite.com", "alice", "pw_new", "", None),
+    ];
+    let chrome_current = vec![];
+
+    let plan = ThreeWayMerger::compute_plan(&apple_current, &chrome_current, &store).unwrap();
+
+    // User decides to SKIP deleting `keepme.com` from Apple
+    let mut skipped = BTreeSet::new();
+    skipped.insert("del_apple:keepme.com:alice".to_string());
+
+    let resolved = plan.resolve_targets_with_options(&ResolveOptions {
+        conflict_resolutions: BTreeMap::new(),
+        default_prefer: None,
+        skipped_action_ids: skipped,
+    });
+
+    assert_eq!(resolved.skipped_count, 1);
+    assert!(resolved.apple_deletions.is_empty());
+    assert_eq!(resolved.chrome_delta_imports.len(), 1);
+    assert_eq!(resolved.chrome_delta_imports[0].key.host, "newsite.com");
+    // Both `keepme.com` (preserved) and `newsite.com` (synced) remain in the next baseline
+    assert_eq!(resolved.new_baseline_entries.len(), 2);
+}
+
+#[test]
+fn test_local_state_profile_display_names_and_ramdisk_csv_scanner() {
+    let temp = tempfile::tempdir().unwrap();
+    let local_state_path = temp.path().join("Local State");
+    std::fs::write(
+        &local_state_path,
+        r#"{
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Personal", "user_name": "oguz@gmail.com" },
+                    "Profile 3": { "name": "Work", "user_name": "" }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let labels = ChromeProvider::parse_local_state_profile_names(&local_state_path);
+    assert_eq!(
+        labels.get("Default").map(String::as_str),
+        Some("Default — Personal (oguz@gmail.com)")
+    );
+    assert_eq!(
+        labels.get("Profile 3").map(String::as_str),
+        Some("Profile 3 — Work")
+    );
+
+    // Verify RamDiskWatcher::scan_directory detects arbitrary filenames by CSV header
+    std::fs::write(
+        temp.path().join("Passwords.csv"),
+        "Title,URL,Username,Password,Notes,OTPAuth\nExample,https://example.com,u,p,,\n",
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("Google Passwords.csv"),
+        "name,url,username,password,note\nExample,https://example.com,u,p,\n",
+    )
+    .unwrap();
+    let scan = RamDiskWatcher::scan_directory(temp.path());
+    assert_eq!(scan.apple_csv_name.as_deref(), Some("Passwords.csv"));
+    assert_eq!(scan.chrome_csv_name.as_deref(), Some("Google Passwords.csv"));
+
+    // Verify PasswordProvider trait implementations
+    let apple_prov = ApplePasswordsProvider;
+    let chrome_prov = ChromeProvider;
+    assert!(apple_prov.capabilities().supports_native_totp);
+    assert!(chrome_prov.capabilities().supports_direct_read);
 }
 
 #[test]

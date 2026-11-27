@@ -1,8 +1,10 @@
-use crate::model::{CredentialEntry, EntryKey};
+use crate::model::{CredentialEntry, EntryKey, ProviderSource};
+use crate::provider::{PasswordProvider, ProviderCapabilities};
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
 use pbkdf2::pbkdf2_hmac;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +25,7 @@ pub const CHROME_V10_PREFIX: &[u8] = b"v10";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChromeProfileInfo {
     pub profile_name: String,
+    pub display_name: String,
     pub profile_dir: PathBuf,
     pub login_data_path: Option<PathBuf>,
     pub account_login_data_path: Option<PathBuf>,
@@ -88,6 +91,8 @@ impl ChromeProvider {
             }
         }
 
+        let local_state_labels = Self::parse_local_state_profile_names(&chrome_base.join("Local State"));
+
         let mut profiles = Vec::new();
         for dir_name in candidate_names {
             let path = chrome_base.join(&dir_name);
@@ -96,8 +101,13 @@ impl ChromeProvider {
             let has_login = login_data.exists();
             let has_account = account_login_data.exists();
             if has_login || has_account {
+                let display_name = local_state_labels
+                    .get(&dir_name)
+                    .cloned()
+                    .unwrap_or_else(|| dir_name.clone());
                 profiles.push(ChromeProfileInfo {
                     profile_name: dir_name,
+                    display_name,
                     profile_dir: path,
                     login_data_path: has_login.then_some(login_data),
                     account_login_data_path: has_account.then_some(account_login_data),
@@ -106,6 +116,47 @@ impl ChromeProvider {
         }
         profiles.sort_by(|a, b| a.profile_name.cmp(&b.profile_name));
         profiles
+    }
+
+    /// Parses Chrome's `Local State` JSON (`profile.info_cache`) to map directory names
+    /// (e.g., `Profile 3`) to human-readable labels (e.g., `Profile 3 — Work (alice@gmail.com)`).
+    pub fn parse_local_state_profile_names(local_state_path: &Path) -> HashMap<String, String> {
+        let mut labels = HashMap::new();
+        let Ok(raw) = std::fs::read_to_string(local_state_path) else {
+            return labels;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return labels;
+        };
+        let Some(info_cache) = json
+            .get("profile")
+            .and_then(|p| p.get("info_cache"))
+            .and_then(|c| c.as_object())
+        else {
+            return labels;
+        };
+
+        for (dir_name, meta) in info_cache {
+            let name = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let user_name = meta
+                .get("user_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+
+            let label = match (name.is_empty(), user_name.is_empty()) {
+                (false, false) => format!("{} — {} ({})", dir_name, name, user_name),
+                (false, true) => format!("{} — {}", dir_name, name),
+                (true, false) => format!("{} ({})", dir_name, user_name),
+                (true, true) => dir_name.clone(),
+            };
+            labels.insert(dir_name.clone(), label);
+        }
+        labels
     }
 
     /// Derives Chrome's 16-byte AES-128 key from the `"Chrome Safe Storage"` Keychain password
@@ -179,17 +230,15 @@ impl ChromeProvider {
     }
 
     /// Reads and decrypts all credentials from a Chrome `Login Data` or `Login Data For Account`
-    /// SQLite database. Copies the database to an ephemeral temporary buffer first so it never
-    /// conflicts with a running Chrome process's file lock.
+    /// SQLite database. Uses RAM-only snapshot handling whenever `/Volumes/PassyncRAM` is mounted,
+    /// or opens SQLite directly in immutable read-only mode so zero plaintext or temp copies touch SSD.
     pub fn read_sqlite_db(db_path: &Path, aes_key: &[u8; 16]) -> Result<Vec<CredentialEntry>> {
         if !db_path.exists() {
             return Ok(Vec::new());
         }
 
-        // Copy SQLite file to a temporary directory in memory / temp so SQLite WAL/lock from running Chrome doesn't block us.
-        let temp_dir = tempfile::tempdir().context("Failed to create temp dir for SQLite snapshot")?;
-        let snapshot_path = temp_dir.path().join("login_data_snapshot.sqlite");
-        if let Err(e) = std::fs::copy(db_path, &snapshot_path) {
+        // Verify readability first so macOS TCC PermissionDenied returns a clear, actionable message.
+        if let Err(e) = std::fs::File::open(db_path) {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 return Err(anyhow!(
                     "macOS App Management / TCC blocked direct reading of Chrome's SQLite file ({:?}). Either: (1) Export Chrome passwords to /Volumes/PassyncRAM/chrome_export.csv (Zero permissions needed!), OR (2) Enable 'passync' in System Settings -> Privacy & Security -> Full Disk Access for 0-click direct SQLite reading.",
@@ -197,14 +246,48 @@ impl ChromeProvider {
                 ));
             }
             return Err(e).with_context(|| {
-                format!(
-                    "Failed to copy Chrome database {:?} for safe reading",
-                    db_path
-                )
+                format!("Failed to open Chrome database {:?} for reading", db_path)
             });
         }
 
-        let conn = Connection::open(&snapshot_path)?;
+        // Prefer copying into the mounted in-memory RAM disk (/Volumes/PassyncRAM) so we avoid
+        // Chrome's live write lock WITHOUT touching the physical SSD. If RAM disk isn't mounted,
+        // open the SQLite file directly in read-only immutable URI mode (zero disk copy).
+        let ramdisk_dir = Path::new("/Volumes/PassyncRAM");
+        let mut ram_snapshot_to_cleanup: Option<PathBuf> = None;
+
+        let conn = if ramdisk_dir.exists() && ramdisk_dir.is_dir() {
+            let snap_path = ramdisk_dir.join(format!(
+                ".chrome_snap_{}.sqlite",
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            std::fs::copy(db_path, &snap_path).with_context(|| {
+                format!(
+                    "Failed to copy Chrome database {:?} into in-memory RAM disk",
+                    db_path
+                )
+            })?;
+            ram_snapshot_to_cleanup = Some(snap_path.clone());
+            Connection::open_with_flags(
+                &snap_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        } else {
+            // Zero-copy read-only immutable URI avoids Chrome's lock and writes zero bytes to disk
+            let immutable_uri = format!("file:{}?immutable=1", db_path.to_string_lossy());
+            Connection::open_with_flags(
+                &immutable_uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .or_else(|_| {
+                Connection::open_with_flags(
+                    db_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+            })?
+        };
 
         // Load optional `password_notes` table if present (Chrome 110+ stores notes in `password_notes` keyed by `parent_id`).
         let mut notes_map: HashMap<i64, Zeroizing<String>> = HashMap::new();
@@ -294,10 +377,16 @@ impl ChromeProvider {
             entries.push(entry);
         }
 
-        // Best-effort zero-out the temp snapshot before tempdir drops
-        if let Ok(len) = std::fs::metadata(&snapshot_path).map(|m| m.len()) {
-            let zeros = vec![0u8; len as usize];
-            let _ = std::fs::write(&snapshot_path, &zeros);
+        drop(stmt);
+        drop(conn);
+
+        // Zeroize and remove the in-memory RAM disk snapshot immediately after reading
+        if let Some(snap_path) = ram_snapshot_to_cleanup {
+            if let Ok(len) = std::fs::metadata(&snap_path).map(|m| m.len()) {
+                let zeros = vec![0u8; len as usize];
+                let _ = std::fs::write(&snap_path, &zeros);
+            }
+            let _ = std::fs::remove_file(&snap_path);
         }
 
         Ok(entries)
@@ -334,14 +423,74 @@ impl ChromeProvider {
             .unwrap_or(false)
     }
 
+    /// Creates a mode-0600 backup copy of a Chrome SQLite database before any destructive
+    /// SQLite write/deletion, keeping at most the 5 most recent backups.
+    pub fn backup_sqlite_db(db_path: &Path, backup_dir: &Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(backup_dir)
+            .with_context(|| format!("Failed to create backup directory {:?}", backup_dir))?;
+
+        let file_stem = db_path
+            .file_name()
+            .map(|n| n.to_string_lossy().replace(' ', "_"))
+            .unwrap_or_else(|| "Login_Data".to_string());
+        let ts = Utc::now().format("%Y%m%d_%H%M%S");
+        let backup_path = backup_dir.join(format!("{}.passync-{}.bak", file_stem, ts));
+
+        std::fs::copy(db_path, &backup_path).with_context(|| {
+            format!(
+                "Failed to create pre-delete backup of {:?} at {:?}",
+                db_path, backup_path
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        // Rotate: keep only the 5 newest `.bak` files
+        if let Ok(entries) = std::fs::read_dir(backup_dir) {
+            let mut baks: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bak"))
+                .collect();
+            baks.sort();
+            if baks.len() > 5 {
+                for old in &baks[..baks.len() - 5] {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+
+        Ok(backup_path)
+    }
+
     /// Option B Direct SQLite Deletion:
-    /// Deletes the specified `EntryKey` records directly from a Chrome SQLite database file.
+    /// Takes an automatic mode-0600 backup first (under `backup_dir` if provided, or Application Support),
+    /// then deletes the specified `EntryKey` records directly from a Chrome SQLite database file.
     /// Returns the number of rows deleted.
     /// NOTE: Should be called when Chrome is closed so Chrome does not overwrite the SQLite file.
     pub fn delete_entries_from_sqlite(db_path: &Path, keys_to_delete: &[EntryKey]) -> Result<usize> {
+        let default_backup_dir = dirs::data_dir()
+            .unwrap_or_else(|| db_path.parent().unwrap_or(Path::new(".")).to_path_buf())
+            .join("com.galaxous.passync")
+            .join("backups");
+        Self::delete_entries_from_sqlite_with_backup(db_path, keys_to_delete, &default_backup_dir)
+            .map(|(count, _)| count)
+    }
+
+    pub fn delete_entries_from_sqlite_with_backup(
+        db_path: &Path,
+        keys_to_delete: &[EntryKey],
+        backup_dir: &Path,
+    ) -> Result<(usize, Option<PathBuf>)> {
         if !db_path.exists() || keys_to_delete.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
+
+        let backup_path = Self::backup_sqlite_db(db_path, backup_dir)?;
 
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open Chrome SQLite DB {:?} for deletion", db_path))?;
@@ -384,7 +533,7 @@ impl ChromeProvider {
         }
         tx.commit()?;
 
-        Ok(deleted_count)
+        Ok((deleted_count, Some(backup_path)))
     }
 
     /// Parses a Google Password Manager CSV (`name,url,username,password,note`).
@@ -465,5 +614,40 @@ impl ChromeProvider {
             }
             _ => "chrome://password-manager/passwords".to_string(),
         }
+    }
+}
+
+impl PasswordProvider for ChromeProvider {
+    fn id(&self) -> &'static str {
+        "google-chrome"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Google Password Manager (Chrome)"
+    }
+
+    fn source(&self) -> ProviderSource {
+        ProviderSource::Chrome
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_direct_read: true,
+            supports_direct_delete: true,
+            supports_native_totp: false,
+            supports_deep_link: true,
+        }
+    }
+
+    fn read_csv(&self, path: &Path) -> Result<Vec<CredentialEntry>> {
+        Self::read_csv_file(path)
+    }
+
+    fn write_csv(&self, path: &Path, entries: &[CredentialEntry]) -> Result<()> {
+        Self::write_csv_file(path, entries)
+    }
+
+    fn deep_link(&self, domain: Option<&str>) -> String {
+        Self::deep_link_url(domain)
     }
 }

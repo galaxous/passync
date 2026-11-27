@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use passync_core::{
-    ApplePasswordsProvider, ChromeProvider, ConflictReason, CredentialEntry, EntryKey,
-    EphemeralRamDisk, MergeAction, MergePlan, MergeSummary, ProviderSource, ThreeWayMerger,
-    ZeroKnowledgeStateStore,
+    ApplePasswordsProvider, ChromeProvider, ConflictReason, CredentialEntry, DuplicateWarning,
+    EntryKey, EphemeralRamDisk, MergeAction, MergePlan, MergeSummary, ProviderSource,
+    RamDiskCsvStatus, RamDiskWatcher, ResolveOptions, ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,26 +20,42 @@ use tauri_plugin_autostart::ManagerExt;
 
 struct AppSessionState {
     ramdisk: Mutex<Option<EphemeralRamDisk>>,
+    ramdisk_watcher: Mutex<Option<RamDiskWatcher>>,
     last_apple_entries: Mutex<Vec<CredentialEntry>>,
     last_chrome_entries: Mutex<Vec<CredentialEntry>>,
     last_plan: Mutex<Option<MergePlan>>,
+    staged_baseline_entries: Mutex<Option<Vec<CredentialEntry>>>,
     watcher_active: Mutex<bool>,
     active_profile: Mutex<String>,
+    available_update_tag: Mutex<Option<String>>,
     tray: Mutex<Option<TrayIcon>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChromeProfileDto {
+    pub profile_name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStatusDto {
+    pub app_version: String,
     pub baseline_count: usize,
     pub last_sync_iso: Option<String>,
     pub chrome_running: bool,
     pub chrome_profiles: Vec<String>,
+    pub chrome_profile_details: Vec<ChromeProfileDto>,
     pub active_profile: String,
     pub ramdisk_mounted: bool,
     pub ramdisk_path: Option<String>,
     pub apple_export_expected_path: Option<String>,
     pub apple_export_detected: bool,
+    pub detected_apple_csv_name: Option<String>,
+    pub detected_chrome_csv_name: Option<String>,
+    pub has_staged_commit: bool,
+    pub staged_baseline_count: usize,
     pub watcher_active: bool,
+    pub available_update_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +80,8 @@ pub struct UiDiffItemDto {
 pub struct UiDiffResponseDto {
     pub summary: MergeSummary,
     pub items: Vec<UiDiffItemDto>,
+    pub duplicates: Vec<DuplicateWarning>,
+    pub empty_side_blocked: Option<String>,
     pub chrome_entry_count: usize,
     pub apple_entry_count: usize,
 }
@@ -77,22 +95,33 @@ pub struct ConflictChoiceDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApplySyncRequestDto {
+pub struct StageSyncRequestDto {
     pub profile: String,
     pub conflict_choices: Vec<ConflictChoiceDto>,
     pub default_prefer: Option<String>,
+    pub skipped_action_ids: Vec<String>,
     pub direct_sqlite_delete: bool,
-    pub unmount_ramdisk_after: bool,
+    pub override_empty_side_safeguard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApplySyncResultDto {
+pub struct StageSyncResultDto {
     pub apple_import_csv_path: Option<String>,
     pub chrome_import_csv_path: Option<String>,
     pub apple_delta_count: usize,
     pub chrome_delta_count: usize,
+    pub apple_deletions_count: usize,
+    pub chrome_deletions_count: usize,
     pub chrome_sqlite_deleted_count: usize,
-    pub new_baseline_count: usize,
+    pub skipped_count: usize,
+    pub pending_baseline_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitBaselineResultDto {
+    pub committed_baseline_count: usize,
+    pub ramdisk_unmounted: bool,
     pub message: String,
 }
 
@@ -103,29 +132,87 @@ fn default_state_db_path() -> PathBuf {
         .join("state.sqlite")
 }
 
+/// Compares two semver strings like `"0.4.0"` and `"v0.5.0"` and returns true if `latest > current`.
+fn is_newer_semver(current: &str, latest_tag: &str) -> bool {
+    let parse = |s: &str| -> (u64, u64, u64) {
+        let clean = s.trim().trim_start_matches('v');
+        let mut parts = clean.split('.').map(|p| {
+            p.split('-')
+                .next()
+                .unwrap_or("0")
+                .parse::<u64>()
+                .unwrap_or(0)
+        });
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
+    };
+    parse(latest_tag) > parse(current)
+}
+
+/// Non-blocking check against GitHub Releases API for newer versions (Tailscale-style update notice).
+fn fetch_latest_github_tag_blocking() -> Option<String> {
+    let out = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "5",
+            "https://api.github.com/repos/galaxous/passync/releases/latest",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let tag = json.get("tag_name")?.as_str()?.trim().to_string();
+    if is_newer_semver(env!("CARGO_PKG_VERSION"), &tag) {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+fn attach_ramdisk_watcher(app: &AppHandle, mount_point: PathBuf) {
+    let handle = app.clone();
+    if let Ok(watcher) = RamDiskWatcher::start(mount_point, Duration::from_millis(600), move |csv_status: RamDiskCsvStatus| {
+        let _ = handle.emit("ramdisk-csv-detected", csv_status);
+        refresh_tray_menu(&handle);
+    }) {
+        let st = app.state::<AppSessionState>();
+        *st.ramdisk_watcher.lock().unwrap() = Some(watcher);
+    }
+}
+
 /// Builds a Tailscale-style structured macOS Menu Bar dropdown menu with live status headers,
-/// submenus for Chrome profiles & quick actions, checkmarks, and keyboard accelerators.
+/// submenus for Chrome profiles & quick actions, checkmarks, update banner, and keyboard shortcuts.
 fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let st = app.state::<AppSessionState>();
 
-    let (baseline_count, last_sync_label) = match ZeroKnowledgeStateStore::open(&default_state_db_path()) {
-        Ok(store) => {
-            let count = store.baseline_count().unwrap_or(0);
-            let ts_label = store
-                .last_sync_timestamp()
-                .ok()
-                .flatten()
-                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
-                .map(|dt| format!("Last Sync: {}", dt.format("%Y-%m-%d %H:%M")))
-                .unwrap_or_else(|| "Last Sync: Never (Baseline Empty)".to_string());
-            (count, ts_label)
-        }
-        Err(_) => (0, "Last Sync: Initializing...".to_string()),
-    };
+    let (baseline_count, last_sync_label) =
+        match ZeroKnowledgeStateStore::open(&default_state_db_path()) {
+            Ok(store) => {
+                let count = store.baseline_count().unwrap_or(0);
+                let ts_label = store
+                    .last_sync_timestamp()
+                    .ok()
+                    .flatten()
+                    .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                    .map(|dt| format!("Last Sync: {}", dt.format("%Y-%m-%d %H:%M")))
+                    .unwrap_or_else(|| "Last Sync: Never (Baseline Empty)".to_string());
+                (count, ts_label)
+            }
+            Err(_) => (0, "Last Sync: Initializing...".to_string()),
+        };
 
     let watcher_active = *st.watcher_active.lock().unwrap();
     let ramdisk_mounted = st.ramdisk.lock().unwrap().is_some();
     let active_prof = st.active_profile.lock().unwrap().clone();
+    let has_staged = st.staged_baseline_entries.lock().unwrap().is_some();
+    let update_tag = st.available_update_tag.lock().unwrap().clone();
 
     let pending_changes = st
         .last_plan
@@ -143,15 +230,17 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
         })
         .unwrap_or(0);
 
-    // 1. Header section (like Tailscale: "passync / Connected & Watching")
-    let status_header_text = if pending_changes > 0 {
+    let status_header_text = if has_staged {
+        "passync — Staged (Awaiting Baseline Commit)".to_string()
+    } else if pending_changes > 0 {
         format!("passync — {} Pending Change(s)", pending_changes)
     } else if watcher_active {
         "passync — Active (FSEvents Watching)".to_string()
     } else {
         "passync — Ready (Zero-Disk Mode)".to_string()
     };
-    let header_item = MenuItem::with_id(app, "header_status", &status_header_text, false, None::<&str>)?;
+    let header_item =
+        MenuItem::with_id(app, "header_status", &status_header_text, false, None::<&str>)?;
     let subheader_item = MenuItem::with_id(
         app,
         "subheader_sync",
@@ -162,7 +251,6 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
 
     let sep1 = PredefinedMenuItem::separator(app)?;
 
-    // 2. Primary Action: Quick Sync & Visual Diff
     let open_diff_item = MenuItem::with_id(
         app,
         "open",
@@ -180,7 +268,6 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
 
     let sep2 = PredefinedMenuItem::separator(app)?;
 
-    // 3. Ephemeral RAM Disk Section (Checkbox / Toggle indicator like Tailscale's switch)
     let ramdisk_status_item = CheckMenuItem::with_id(
         app,
         "toggle_ramdisk",
@@ -194,33 +281,44 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
         Some("CmdOrCtrl+M"),
     )?;
 
-    // 4. Submenu: Chrome Profiles (`Chrome Profile: Default  >`)
     let discovered_profiles = ChromeProvider::discover_profiles();
-    let profile_names: Vec<String> = if discovered_profiles.is_empty() {
-        vec!["Default".to_string()]
-    } else {
-        discovered_profiles.into_iter().map(|p| p.profile_name).collect()
-    };
+    let active_display = discovered_profiles
+        .iter()
+        .find(|p| p.profile_name == active_prof)
+        .map(|p| p.display_name.clone())
+        .unwrap_or_else(|| active_prof.clone());
 
     let profiles_submenu = Submenu::with_id(
         app,
         "submenu_profiles",
-        &format!("Chrome Profile ({})", active_prof),
+        &format!("Chrome Profile ({})", active_display),
         true,
     )?;
-    for p_name in &profile_names {
+
+    if discovered_profiles.is_empty() {
         let chk = CheckMenuItem::with_id(
             app,
-            &format!("select_profile:{}", p_name),
-            p_name,
+            "select_profile:Default",
+            "Default",
             true,
-            p_name == &active_prof,
+            true,
             None::<&str>,
         )?;
         profiles_submenu.append(&chk)?;
+    } else {
+        for p in &discovered_profiles {
+            let chk = CheckMenuItem::with_id(
+                app,
+                &format!("select_profile:{}", p.profile_name),
+                &p.display_name,
+                true,
+                p.profile_name == active_prof,
+                None::<&str>,
+            )?;
+            profiles_submenu.append(&chk)?;
+        }
     }
 
-    // 5. Submenu: Password Managers & Volumes (`Password Managers  >`)
     let managers_submenu = Submenu::with_id(
         app,
         "submenu_managers",
@@ -255,11 +353,7 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
 
     let sep3 = PredefinedMenuItem::separator(app)?;
 
-    // 6. Preferences / Autostart & Version Info
-    let autostart_enabled = app
-        .autolaunch()
-        .is_enabled()
-        .unwrap_or(false);
+    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let autostart_item = CheckMenuItem::with_id(
         app,
         "toggle_autostart",
@@ -279,23 +373,22 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
         false,
         None::<&str>,
     )?;
+
+    let update_label = match update_tag {
+        Some(tag) => format!("Update Available: {} — Click to Install...", tag),
+        None => "Check & Install Latest GitHub Release...".to_string(),
+    };
     let update_item = MenuItem::with_id(
         app,
         "self_update",
-        "Check & Install Latest GitHub Release...",
+        &update_label,
         true,
         Some("CmdOrCtrl+U"),
     )?;
 
     let sep4 = PredefinedMenuItem::separator(app)?;
 
-    let quit_item = MenuItem::with_id(
-        app,
-        "quit",
-        "Quit passync",
-        true,
-        Some("CmdOrCtrl+Q"),
-    )?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit passync", true, Some("CmdOrCtrl+Q"))?;
 
     Menu::with_items(
         app,
@@ -331,7 +424,6 @@ fn build_tray_template_image() -> Image<'static> {
             let py = y as f64 + 0.5 - cy;
             let mut alpha: f64 = 0.0;
 
-            // 1. Sleek rounded shield contour
             if (-16.5..=16.5).contains(&py) {
                 let t = ((py + 15.0) / 30.0).max(0.0);
                 let half_w = 13.5 * (1.0 - 0.55 * t.powf(1.7));
@@ -351,7 +443,6 @@ fn build_tray_template_image() -> Image<'static> {
                 }
             }
 
-            // 2. Inner key + sync teeth motif
             let d_ring = (px.hypot(py + 3.5) - 4.0).abs();
             if d_ring < 1.8 {
                 alpha = alpha.max((1.8 - d_ring).clamp(0.0, 1.0));
@@ -399,6 +490,14 @@ fn get_app_status(
 
     let profiles = ChromeProvider::discover_profiles();
     let profile_names: Vec<String> = profiles.iter().map(|p| p.profile_name.clone()).collect();
+    let profile_details: Vec<ChromeProfileDto> = profiles
+        .iter()
+        .map(|p| ChromeProfileDto {
+            profile_name: p.profile_name.clone(),
+            display_name: p.display_name.clone(),
+        })
+        .collect();
+
     let active_profile = if let Some(p) = profile {
         *state.active_profile.lock().unwrap() = p.clone();
         p
@@ -407,36 +506,57 @@ fn get_app_status(
     };
 
     let guard = state.ramdisk.lock().unwrap();
-    let (ramdisk_mounted, ramdisk_path, apple_export_expected_path, apple_export_detected) =
-        match guard.as_ref() {
-            Some(rd) => {
-                let exp = rd.apple_export_csv_path();
-                let exists = exp.exists();
-                (
-                    true,
-                    Some(rd.mount_point().to_string_lossy().to_string()),
-                    Some(exp.to_string_lossy().to_string()),
-                    exists,
-                )
-            }
-            None => (false, None, None, false),
-        };
+    let (
+        ramdisk_mounted,
+        ramdisk_path,
+        apple_export_expected_path,
+        apple_export_detected,
+        detected_apple_csv_name,
+        detected_chrome_csv_name,
+    ) = match guard.as_ref() {
+        Some(rd) => {
+            let scan = RamDiskWatcher::scan_directory(rd.mount_point());
+            let exp = rd.apple_export_csv_path();
+            (
+                true,
+                Some(rd.mount_point().to_string_lossy().to_string()),
+                Some(exp.to_string_lossy().to_string()),
+                scan.apple_csv_path.is_some(),
+                scan.apple_csv_name,
+                scan.chrome_csv_name,
+            )
+        }
+        None => (false, None, None, false, None, None),
+    };
     drop(guard);
 
+    let staged_guard = state.staged_baseline_entries.lock().unwrap();
+    let has_staged_commit = staged_guard.is_some();
+    let staged_baseline_count = staged_guard.as_ref().map(|v| v.len()).unwrap_or(0);
+    drop(staged_guard);
+
     let watcher_active = *state.watcher_active.lock().unwrap();
+    let available_update_tag = state.available_update_tag.lock().unwrap().clone();
     refresh_tray_menu(&app);
 
     Ok(AppStatusDto {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         baseline_count,
         last_sync_iso,
         chrome_running: ChromeProvider::is_chrome_running(),
         chrome_profiles: profile_names,
+        chrome_profile_details: profile_details,
         active_profile,
         ramdisk_mounted,
         ramdisk_path,
         apple_export_expected_path,
         apple_export_detected,
+        detected_apple_csv_name,
+        detected_chrome_csv_name,
+        has_staged_commit,
+        staged_baseline_count,
         watcher_active,
+        available_update_tag,
     })
 }
 
@@ -446,12 +566,19 @@ fn mount_ramdisk_session(
     state: State<'_, AppSessionState>,
     profile: Option<String>,
 ) -> Result<AppStatusDto, String> {
-    {
+    let mount_point_opt = {
         let mut guard = state.ramdisk.lock().unwrap();
         if guard.is_none() {
             let rd = EphemeralRamDisk::mount_default().map_err(|e| e.to_string())?;
+            let mp = rd.mount_point().to_path_buf();
             *guard = Some(rd);
+            Some(mp)
+        } else {
+            None
         }
+    };
+    if let Some(mp) = mount_point_opt {
+        attach_ramdisk_watcher(&app, mp);
     }
     get_app_status(app, state, profile)
 }
@@ -462,6 +589,7 @@ fn unmount_ramdisk_session(
     state: State<'_, AppSessionState>,
     profile: Option<String>,
 ) -> Result<AppStatusDto, String> {
+    *state.ramdisk_watcher.lock().unwrap() = None;
     {
         let mut guard = state.ramdisk.lock().unwrap();
         if let Some(mut rd) = guard.take() {
@@ -482,42 +610,24 @@ fn compute_three_way_diff(
     let store =
         ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
 
-    // 1. Load Apple Passwords entries from RAM disk (auto-detecting any Apple CSV on /Volumes/PassyncRAM) or explicit CSV path
-    let apple_csv_path = if let Some(custom) = apple_csv_override.filter(|s| !s.trim().is_empty()) {
-        PathBuf::from(custom)
-    } else {
-        let guard = state.ramdisk.lock().unwrap();
-        let default_path = guard
-            .as_ref()
-            .map(|rd| rd.apple_export_csv_path())
-            .unwrap_or_else(|| PathBuf::from("/Volumes/PassyncRAM/apple_export.csv"));
-        if default_path.exists() {
-            default_path
-        } else {
-            detect_csv_on_ramdisk(true).unwrap_or(default_path)
-        }
+    let ramdisk_scan = RamDiskWatcher::scan_directory(std::path::Path::new("/Volumes/PassyncRAM"));
+
+    // 1. Load Apple Passwords entries from explicit path or auto-detected on /Volumes/PassyncRAM
+    let apple_csv_path = apple_csv_override
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| ramdisk_scan.apple_csv_path.clone().map(PathBuf::from));
+
+    let apple_entries = match apple_csv_path.filter(|p| p.exists()) {
+        Some(path) => ApplePasswordsProvider::read_csv_file(&path).map_err(|e| e.to_string())?,
+        None => Vec::new(),
     };
 
-    let apple_entries = if apple_csv_path.exists() {
-        ApplePasswordsProvider::read_csv_file(&apple_csv_path).map_err(|e| e.to_string())?
-    } else {
-        Vec::new()
-    };
-
-    // 2. Load Chrome entries:
-    //    - First check if user specified a Chrome CSV or exported one onto /Volumes/PassyncRAM (`chrome_export.csv` or `Google Passwords.csv`)
-    //    - Otherwise read directly from Chrome SQLite + macOS Keychain
+    // 2. Load Chrome entries: explicit path -> auto-detected on RAM disk -> direct SQLite + Keychain
     let auto_chrome_csv = chrome_csv_override
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            let candidate = PathBuf::from("/Volumes/PassyncRAM/chrome_export.csv");
-            if candidate.exists() {
-                Some(candidate)
-            } else {
-                detect_csv_on_ramdisk(false)
-            }
-        });
+        .or_else(|| ramdisk_scan.chrome_csv_path.clone().map(PathBuf::from));
 
     let chrome_entries = if let Some(chrome_csv_path) = auto_chrome_csv.filter(|p| p.exists()) {
         ChromeProvider::read_csv_file(&chrome_csv_path).map_err(|e| e.to_string())?
@@ -526,7 +636,12 @@ fn compute_three_way_diff(
         let target_prof = profiles
             .into_iter()
             .find(|p| p.profile_name == profile)
-            .ok_or_else(|| format!("Chrome profile '{}' not found in ~/Library/Application Support/Google/Chrome", profile))?;
+            .ok_or_else(|| {
+                format!(
+                    "Chrome profile '{}' not found in ~/Library/Application Support/Google/Chrome",
+                    profile
+                )
+            })?;
         let aes_key = ChromeProvider::get_macos_chrome_key().map_err(|e| e.to_string())?;
         ChromeProvider::read_profile_entries(&target_prof, &aes_key).map_err(|e| e.to_string())?
     };
@@ -542,35 +657,49 @@ fn compute_three_way_diff(
     }
 
     let summary = plan.summary.clone();
+    let duplicates = plan.duplicates.clone();
+    let empty_side_blocked = plan.empty_side_blocked.clone();
     let apple_count = apple_entries.len();
     let chrome_count = chrome_entries.len();
 
     *state.last_apple_entries.lock().unwrap() = apple_entries;
     *state.last_chrome_entries.lock().unwrap() = chrome_entries;
     *state.last_plan.lock().unwrap() = Some(plan);
+    *state.staged_baseline_entries.lock().unwrap() = None;
 
     refresh_tray_menu(&app);
 
     Ok(UiDiffResponseDto {
         summary,
         items,
+        duplicates,
+        empty_side_blocked,
         chrome_entry_count: chrome_count,
         apple_entry_count: apple_count,
     })
 }
 
+/// Phase 1 of Two-Phase Commit: writes delta import CSVs onto `/Volumes/PassyncRAM`,
+/// optionally runs backed-up Direct Chrome SQLite deletions, and stages the next baseline
+/// in memory WITHOUT overwriting `state.sqlite` until the user confirms import.
 #[tauri::command]
-fn apply_sync_plan(
+fn stage_sync_plan(
     app: AppHandle,
     state: State<'_, AppSessionState>,
-    req: ApplySyncRequestDto,
-) -> Result<ApplySyncResultDto, String> {
+    req: StageSyncRequestDto,
+) -> Result<StageSyncResultDto, String> {
     let plan = state
         .last_plan
         .lock()
         .unwrap()
         .clone()
         .ok_or_else(|| "No active 3-way diff plan computed yet.".to_string())?;
+
+    if let Some(reason) = &plan.empty_side_blocked {
+        if !req.override_empty_side_safeguard {
+            return Err(reason.clone());
+        }
+    }
 
     let mut resolutions = BTreeMap::new();
     for choice in &req.conflict_choices {
@@ -593,12 +722,21 @@ fn apply_sync_plan(
         _ => None,
     };
 
-    let resolved = plan.resolve_targets(&resolutions, default_prefer);
+    let skipped_action_ids: BTreeSet<String> = req.skipped_action_ids.into_iter().collect();
 
+    let resolved = plan.resolve_targets_with_options(&ResolveOptions {
+        conflict_resolutions: resolutions,
+        default_prefer,
+        skipped_action_ids,
+    });
+
+    let mut new_mount_point: Option<PathBuf> = None;
     let (apple_import_csv_path, chrome_import_csv_path) = {
         let mut guard = state.ramdisk.lock().unwrap();
         if guard.is_none() {
-            *guard = Some(EphemeralRamDisk::mount_default().map_err(|e| e.to_string())?);
+            let rd = EphemeralRamDisk::mount_default().map_err(|e| e.to_string())?;
+            new_mount_point = Some(rd.mount_point().to_path_buf());
+            *guard = Some(rd);
         }
         let rd = guard.as_ref().unwrap();
         let a_path = rd.apple_import_csv_path();
@@ -612,6 +750,9 @@ fn apply_sync_plan(
             Some(c_path.to_string_lossy().to_string()),
         )
     };
+    if let Some(mp) = new_mount_point {
+        attach_ramdisk_watcher(&app, mp);
+    }
 
     let mut chrome_sqlite_deleted_count = 0usize;
     if req.direct_sqlite_delete && !resolved.chrome_deletions.is_empty() {
@@ -641,31 +782,72 @@ fn apply_sync_plan(
         }
     }
 
+    let pending_count = resolved.new_baseline_entries.len();
+    *state.staged_baseline_entries.lock().unwrap() = Some(resolved.new_baseline_entries);
+    refresh_tray_menu(&app);
+
+    Ok(StageSyncResultDto {
+        apple_import_csv_path,
+        chrome_import_csv_path,
+        apple_delta_count: resolved.apple_delta_imports.len(),
+        chrome_delta_count: resolved.chrome_delta_imports.len(),
+        apple_deletions_count: resolved.apple_deletions.len(),
+        chrome_deletions_count: resolved.chrome_deletions.len(),
+        chrome_sqlite_deleted_count,
+        skipped_count: resolved.skipped_count,
+        pending_baseline_count: pending_count,
+        message: format!(
+            "Step 4a Complete: Delta CSVs staged on /Volumes/PassyncRAM ({} skipped). Import them into Passwords.app / Chrome, then click 'Confirm Import & Commit Baseline'.",
+            resolved.skipped_count
+        ),
+    })
+}
+
+/// Phase 2 of Two-Phase Commit: atomically commits the staged Zero-Knowledge BLAKE3 baseline
+/// to `state.sqlite` after the user confirms they imported the delta CSVs, and optionally
+/// zeroizes + unmounts `/Volumes/PassyncRAM`.
+#[tauri::command]
+fn commit_staged_baseline(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+    unmount_ramdisk_after: bool,
+) -> Result<CommitBaselineResultDto, String> {
+    let entries = state
+        .staged_baseline_entries
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| "No staged sync plan waiting to be committed.".to_string())?;
+
     let mut store =
         ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
     store
-        .replace_baseline(&resolved.new_baseline_entries)
+        .replace_baseline(&entries)
         .map_err(|e| e.to_string())?;
 
-    if req.unmount_ramdisk_after {
+    let mut ramdisk_unmounted = false;
+    if unmount_ramdisk_after {
+        *state.ramdisk_watcher.lock().unwrap() = None;
         let mut guard = state.ramdisk.lock().unwrap();
         if let Some(mut rd) = guard.take() {
             rd.zeroize_and_unmount().map_err(|e| e.to_string())?;
+            ramdisk_unmounted = true;
         }
     }
 
     refresh_tray_menu(&app);
 
-    Ok(ApplySyncResultDto {
-        apple_import_csv_path,
-        chrome_import_csv_path,
-        apple_delta_count: resolved.apple_delta_imports.len(),
-        chrome_delta_count: resolved.chrome_delta_imports.len(),
-        chrome_sqlite_deleted_count,
-        new_baseline_count: resolved.new_baseline_entries.len(),
+    Ok(CommitBaselineResultDto {
+        committed_baseline_count: entries.len(),
+        ramdisk_unmounted,
         message: format!(
-            "3-way sync applied! Baseline updated with {} zero-knowledge BLAKE3 records.",
-            resolved.new_baseline_entries.len()
+            "Baseline committed with {} Zero-Knowledge BLAKE3 records!{}",
+            entries.len(),
+            if ramdisk_unmounted {
+                " Ephemeral RAM disk zeroized & unmounted."
+            } else {
+                ""
+            }
         ),
     })
 }
@@ -753,6 +935,7 @@ echo "$TAG_NAME"
         }
         let tag = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let st = app.state::<AppSessionState>();
+        *st.ramdisk_watcher.lock().unwrap() = None;
         let mut guard = st.ramdisk.lock().unwrap();
         if let Some(mut rd) = guard.take() {
             let _ = rd.zeroize_and_unmount();
@@ -769,41 +952,11 @@ echo "$TAG_NAME"
     }
 }
 
-/// Auto-detects Apple Passwords (`Title,URL,Username,Password,Notes,OTPAuth`) or
-/// Google Chrome (`name,url,username,password,note`) CSV files dropped on `/Volumes/PassyncRAM`
-/// regardless of their filename (e.g. `Passwords.csv` or `Google Passwords.csv`).
-fn detect_csv_on_ramdisk(want_apple: bool) -> Option<PathBuf> {
-    let entries = std::fs::read_dir("/Volumes/PassyncRAM").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if !fname.ends_with(".csv")
-            || fname == "import_to_apple.csv"
-            || fname == "import_to_chrome.csv"
-        {
-            continue;
-        }
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Some(first_line) = content.lines().next() {
-                let header = first_line.trim();
-                let is_apple_header = header.starts_with("Title,URL,Username,Password");
-                let is_chrome_header = header.starts_with("name,url,username,password");
-                if want_apple && is_apple_header {
-                    return Some(path);
-                }
-                if !want_apple && is_chrome_header {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
+    let id = action.action_id()?;
     match action {
         MergeAction::AddToChrome { key, apple_entry } => Some(UiDiffItemDto {
-            id: format!("add_chrome:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "add_to_chrome".to_string(),
@@ -819,7 +972,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
             apple_deep_link: ApplePasswordsProvider::deep_link_url(Some(&key.host)),
         }),
         MergeAction::AddToApple { key, chrome_entry } => Some(UiDiffItemDto {
-            id: format!("add_apple:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "add_to_apple".to_string(),
@@ -839,7 +992,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
             old_chrome,
             new_apple,
         } => Some(UiDiffItemDto {
-            id: format!("upd_chrome:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "update_chrome".to_string(),
@@ -859,7 +1012,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
             old_apple,
             new_chrome,
         } => Some(UiDiffItemDto {
-            id: format!("upd_apple:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "update_apple".to_string(),
@@ -875,7 +1028,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
             apple_deep_link: ApplePasswordsProvider::deep_link_url(Some(&key.host)),
         }),
         MergeAction::DeleteFromApple { key, apple_entry } => Some(UiDiffItemDto {
-            id: format!("del_apple:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "delete_from_apple".to_string(),
@@ -891,7 +1044,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
             apple_deep_link: ApplePasswordsProvider::deep_link_url(Some(&key.host)),
         }),
         MergeAction::DeleteFromChrome { key, chrome_entry } => Some(UiDiffItemDto {
-            id: format!("del_chrome:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "delete_from_chrome".to_string(),
@@ -947,7 +1100,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
                 });
 
             Some(UiDiffItemDto {
-                id: format!("conflict:{}:{}", key.display_domain(), key.username),
+                id,
                 domain: key.display_domain(),
                 username: key.username.clone(),
                 action_type: "conflict".to_string(),
@@ -964,7 +1117,7 @@ fn map_action_to_dto(action: &MergeAction) -> Option<UiDiffItemDto> {
             })
         }
         MergeAction::InSync { key, entry, .. } => Some(UiDiffItemDto {
-            id: format!("sync:{}:{}", key.display_domain(), key.username),
+            id,
             domain: key.display_domain(),
             username: key.username.clone(),
             action_type: "in_sync".to_string(),
@@ -991,22 +1144,24 @@ fn main() {
         ))
         .manage(AppSessionState {
             ramdisk: Mutex::new(None),
+            ramdisk_watcher: Mutex::new(None),
             last_apple_entries: Mutex::new(Vec::new()),
             last_chrome_entries: Mutex::new(Vec::new()),
             last_plan: Mutex::new(None),
+            staged_baseline_entries: Mutex::new(None),
             watcher_active: Mutex::new(false),
             active_profile: Mutex::new("Default".to_string()),
+            available_update_tag: Mutex::new(None),
             tray: Mutex::new(None),
         })
         .on_window_event(|window, event| {
-            // Keep app alive in the macOS Menu Bar when closing the window
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
                 api.prevent_close();
             }
         })
         .setup(|app| {
-            // Start real-time FSEvents watcher on Chrome SQLite databases (replaces cron job)
+            // 1. Start real-time FSEvents watcher on Chrome SQLite databases (replaces cron job)
             let handle = app.handle().clone();
             if let Ok(watcher) = passync_core::ChromeWatcher::start(
                 Duration::from_secs(2),
@@ -1022,6 +1177,17 @@ fn main() {
                 *st.watcher_active.lock().unwrap() = !watcher.watched_paths.is_empty();
                 Box::leak(Box::new(watcher));
             }
+
+            // 2. Background GitHub Release update check (Tailscale-style)
+            let update_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                if let Some(tag) = fetch_latest_github_tag_blocking() {
+                    let st = update_handle.state::<AppSessionState>();
+                    *st.available_update_tag.lock().unwrap() = Some(tag.clone());
+                    let _ = update_handle.emit("update-available", tag);
+                    refresh_tray_menu(&update_handle);
+                }
+            });
 
             let menu = build_tailscale_style_tray_menu(app.handle())?;
             let tray_icon_image = build_tray_template_image();
@@ -1047,17 +1213,24 @@ fn main() {
                         let _ = app_handle.emit("trigger-analyze-diff", true);
                     } else if id == "toggle_ramdisk" {
                         let st = app_handle.state::<AppSessionState>();
-                        let mut guard = st.ramdisk.lock().unwrap();
-                        let now_mounted = if let Some(mut rd) = guard.take() {
-                            let _ = rd.zeroize_and_unmount();
-                            false
-                        } else if let Ok(rd) = EphemeralRamDisk::mount_default() {
-                            *guard = Some(rd);
-                            true
-                        } else {
-                            false
+                        let mut mounted_path: Option<PathBuf> = None;
+                        let now_mounted = {
+                            let mut guard = st.ramdisk.lock().unwrap();
+                            if let Some(mut rd) = guard.take() {
+                                *st.ramdisk_watcher.lock().unwrap() = None;
+                                let _ = rd.zeroize_and_unmount();
+                                false
+                            } else if let Ok(rd) = EphemeralRamDisk::mount_default() {
+                                mounted_path = Some(rd.mount_point().to_path_buf());
+                                *guard = Some(rd);
+                                true
+                            } else {
+                                false
+                            }
                         };
-                        drop(guard);
+                        if let Some(mp) = mounted_path {
+                            attach_ramdisk_watcher(app_handle, mp);
+                        }
                         let _ = app_handle.emit("ramdisk-changed", now_mounted);
                         refresh_tray_menu(app_handle);
                     } else if let Some(prof_name) = id.strip_prefix("select_profile:") {
@@ -1086,6 +1259,7 @@ fn main() {
                         });
                     } else if id == "quit" {
                         let st = app_handle.state::<AppSessionState>();
+                        *st.ramdisk_watcher.lock().unwrap() = None;
                         let mut guard = st.ramdisk.lock().unwrap();
                         if let Some(mut rd) = guard.take() {
                             let _ = rd.zeroize_and_unmount();
@@ -1105,7 +1279,8 @@ fn main() {
             mount_ramdisk_session,
             unmount_ramdisk_session,
             compute_three_way_diff,
-            apply_sync_plan,
+            stage_sync_plan,
+            commit_staged_baseline,
             open_external_deep_link,
             install_latest_github_release
         ])

@@ -97,5 +97,8 @@ APPLE_APP_SPECIFIC_PASSWORD="xxxx-xxxx-xxxx-xxxx" \
 
 ---
 
+## Roadmap & Future Providers
+`passync` **v1.0.0** focuses on making **iCloud Passwords ↔ Google Chrome** synchronization rock-solid. For upcoming providers (**Bitwarden/Vaultwarden, Firefox, 1Password, KeePassXC, Proton Pass**) and contributor guidelines using the [`PasswordProvider`](crates/passync-core/src/provider.rs) trait, see [ROADMAP.md](ROADMAP.md).
+
 ## License
 MIT
