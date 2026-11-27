@@ -119,6 +119,36 @@ pub struct StageSyncResultDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickPushItemDto {
+    pub id: String,
+    pub domain: String,
+    pub username: String,
+    pub status: String, // "new" | "updated" | "synced"
+    pub title: String,
+    pub url: String,
+    pub password: String,
+    pub notes: String,
+    pub has_totp: bool,
+    pub chrome_deep_link: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickPushResponseDto {
+    pub profile: String,
+    pub new_count: usize,
+    pub updated_count: usize,
+    pub synced_count: usize,
+    pub items: Vec<QuickPushItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickPushStageResultDto {
+    pub csv_path: String,
+    pub pushed_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitBaselineResultDto {
     pub committed_baseline_count: usize,
     pub ramdisk_unmounted: bool,
@@ -597,6 +627,223 @@ fn unmount_ramdisk_session(
         }
     }
     get_app_status(app, state, profile)
+}
+
+/// Quick Push (Option B): Reads Chrome passwords directly via SQLite + macOS Keychain
+/// (0 clicks, no Apple CSV required!) and compares them against the Zero-Knowledge BLAKE3
+/// baseline to highlight newly added and updated Chrome passwords ready to push to iCloud.
+#[tauri::command]
+fn load_chrome_quick_push(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+    profile: String,
+) -> Result<QuickPushResponseDto, String> {
+    let store =
+        ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
+    let baseline = store.load_all_records().map_err(|e| e.to_string())?;
+
+    let profiles = ChromeProvider::discover_profiles();
+    let target_prof = profiles
+        .into_iter()
+        .find(|p| p.profile_name == profile)
+        .ok_or_else(|| {
+            format!(
+                "Chrome profile '{}' not found in ~/Library/Application Support/Google/Chrome",
+                profile
+            )
+        })?;
+    let aes_key = ChromeProvider::get_macos_chrome_key().map_err(|e| e.to_string())?;
+    let chrome_entries =
+        ChromeProvider::read_profile_entries(&target_prof, &aes_key).map_err(|e| e.to_string())?;
+
+    let mut new_count = 0usize;
+    let mut updated_count = 0usize;
+    let mut synced_count = 0usize;
+    let mut items = Vec::with_capacity(chrome_entries.len());
+
+    for entry in &chrome_entries {
+        let key_hash = store.hash_entry_key(&entry.key);
+        let status = match baseline.get(&key_hash) {
+            None => {
+                new_count += 1;
+                "new"
+            }
+            Some(rec) => {
+                if store.matches_baseline(entry, rec) {
+                    synced_count += 1;
+                    "synced"
+                } else {
+                    updated_count += 1;
+                    "updated"
+                }
+            }
+        };
+
+        items.push(QuickPushItemDto {
+            id: format!("qp:{}:{}", entry.key.display_domain(), entry.key.username),
+            domain: entry.key.display_domain(),
+            username: entry.key.username.clone(),
+            status: status.to_string(),
+            title: entry.title.clone(),
+            url: entry.url.clone(),
+            password: entry.password().to_string(),
+            notes: entry.notes().to_string(),
+            has_totp: entry.otp_auth().is_some(),
+            chrome_deep_link: ChromeProvider::deep_link_url(Some(&entry.key.host)),
+        });
+    }
+
+    // Sort: updated first, then new, then synced; alphabetically by domain within each group
+    items.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "updated" => 0,
+            "new" => 1,
+            _ => 2,
+        };
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then_with(|| a.domain.cmp(&b.domain))
+            .then_with(|| a.username.cmp(&b.username))
+    });
+
+    *state.last_chrome_entries.lock().unwrap() = chrome_entries;
+    *state.active_profile.lock().unwrap() = profile.clone();
+    refresh_tray_menu(&app);
+
+    Ok(QuickPushResponseDto {
+        profile,
+        new_count,
+        updated_count,
+        synced_count,
+        items,
+    })
+}
+
+/// Option B One-Click Bulk Push (`Chrome -> iCloud`):
+/// 1. Silently mounts `/Volumes/PassyncRAM` in memory if not already mounted.
+/// 2. Writes ONLY the user-selected Chrome entries to `/Volumes/PassyncRAM/import_to_apple.csv`.
+/// 3. Copies the RAM-disk CSV path to clipboard (`pbcopy`), reveals it in Finder (`open -R`),
+///    and brings Apple `Passwords.app` to the front so the user only needs to Import + Touch ID.
+/// 4. Stages those selected entries for incremental baseline upsert when the user clicks "Done".
+#[tauri::command]
+fn quick_push_to_icloud(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+    selected_ids: Vec<String>,
+) -> Result<QuickPushStageResultDto, String> {
+    if selected_ids.is_empty() {
+        return Err("Select at least one password to push to iCloud Passwords.".to_string());
+    }
+    let selected_set: BTreeSet<String> = selected_ids.into_iter().collect();
+
+    let all_chrome = state.last_chrome_entries.lock().unwrap().clone();
+    let chosen: Vec<CredentialEntry> = all_chrome
+        .into_iter()
+        .filter(|e| {
+            let id = format!("qp:{}:{}", e.key.display_domain(), e.key.username);
+            selected_set.contains(&id)
+        })
+        .collect();
+
+    if chosen.is_empty() {
+        return Err("None of the selected entries were found in the current Chrome list.".to_string());
+    }
+
+    let mut new_mount_point: Option<PathBuf> = None;
+    let csv_path = {
+        let mut guard = state.ramdisk.lock().unwrap();
+        if guard.is_none() {
+            let rd = EphemeralRamDisk::mount_default().map_err(|e| e.to_string())?;
+            new_mount_point = Some(rd.mount_point().to_path_buf());
+            *guard = Some(rd);
+        }
+        let rd = guard.as_ref().unwrap();
+        let out_path = rd.apple_import_csv_path();
+        ApplePasswordsProvider::write_csv_file(&out_path, &chosen).map_err(|e| e.to_string())?;
+        out_path
+    };
+    if let Some(mp) = new_mount_point {
+        attach_ramdisk_watcher(&app, mp);
+    }
+
+    let csv_path_str = csv_path.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        // Copy exact path to clipboard so ⌘⇧G in Passwords.app's File Import dialog pastes it instantly
+        if let Ok(mut child) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(csv_path_str.as_bytes());
+            }
+            let _ = child.wait();
+        }
+        // Reveal the generated CSV in Finder and open Apple Passwords.app
+        let _ = std::process::Command::new("open")
+            .args(["-R", &csv_path_str])
+            .status();
+        let _ = ApplePasswordsProvider::open_passwords_app();
+    }
+
+    let count = chosen.len();
+    *state.staged_baseline_entries.lock().unwrap() = Some(chosen);
+    refresh_tray_menu(&app);
+
+    Ok(QuickPushStageResultDto {
+        csv_path: csv_path_str,
+        pushed_count: count,
+        message: format!(
+            "Ready! {} password(s) written to RAM Disk & path copied to clipboard. In Apple Passwords: File → Import Passwords from File... (⌘⇧G → Paste) → Touch ID, then click 'Done (Mark Synced)'.",
+            count
+        ),
+    })
+}
+
+/// Incrementally upserts ONLY the pushed entries into `state.sqlite` (preserving all other
+/// existing baseline hashes!) and immediately zeroizes + unmounts `/Volumes/PassyncRAM`.
+#[tauri::command]
+fn commit_quick_push_baseline(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+) -> Result<CommitBaselineResultDto, String> {
+    let entries = state
+        .staged_baseline_entries
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| "No Quick Push batch waiting to be marked as synced.".to_string())?;
+
+    let store =
+        ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
+    for entry in &entries {
+        store.upsert_entry(entry).map_err(|e| e.to_string())?;
+    }
+    let total_baseline = store.baseline_count().map_err(|e| e.to_string())?;
+
+    *state.ramdisk_watcher.lock().unwrap() = None;
+    let mut ramdisk_unmounted = false;
+    {
+        let mut guard = state.ramdisk.lock().unwrap();
+        if let Some(mut rd) = guard.take() {
+            rd.zeroize_and_unmount().map_err(|e| e.to_string())?;
+            ramdisk_unmounted = true;
+        }
+    }
+
+    refresh_tray_menu(&app);
+
+    Ok(CommitBaselineResultDto {
+        committed_baseline_count: total_baseline,
+        ramdisk_unmounted,
+        message: format!(
+            "Marked {} password(s) as synced in Zero-Knowledge Baseline (total tracked: {}). RAM Disk zeroized & unmounted.",
+            entries.len(),
+            total_baseline
+        ),
+    })
 }
 
 #[tauri::command]
@@ -1278,6 +1525,9 @@ fn main() {
             get_app_status,
             mount_ramdisk_session,
             unmount_ramdisk_session,
+            load_chrome_quick_push,
+            quick_push_to_icloud,
+            commit_quick_push_baseline,
             compute_three_way_diff,
             stage_sync_plan,
             commit_staged_baseline,
