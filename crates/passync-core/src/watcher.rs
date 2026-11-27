@@ -22,8 +22,16 @@ impl ChromeWatcher {
         F: FnMut(PathBuf) + Send + 'static,
     {
         let profiles = ChromeProvider::discover_profiles();
-        let watched_dirs: Vec<PathBuf> = profiles.into_iter().map(|p| p.profile_dir).collect();
-        Self::start_for_dirs(watched_dirs, debounce_dur, move |p| on_change(p))
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for p in profiles {
+            if let Some(ld) = p.login_data_path {
+                targets.push(ld);
+            }
+            if let Some(ald) = p.account_login_data_path {
+                targets.push(ald);
+            }
+        }
+        Self::start_for_dirs(targets, debounce_dur, move |p| on_change(p))
     }
 
     pub fn start_for_dirs<F>(

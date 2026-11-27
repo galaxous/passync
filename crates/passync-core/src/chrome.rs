@@ -62,30 +62,45 @@ impl ChromeProvider {
     }
 
     pub fn discover_profiles_in_dir(chrome_base: &Path) -> Vec<ChromeProfileInfo> {
-        let Ok(entries) = std::fs::read_dir(chrome_base) else {
-            return Vec::new();
-        };
+        let mut candidate_names: Vec<String> = Vec::new();
+
+        // 1. Try standard directory listing first (works in tests or when parent dir listing is allowed)
+        if let Ok(entries) = std::fs::read_dir(chrome_base) {
+            for entry in entries.flatten() {
+                let dir_name = entry.file_name().to_string_lossy().to_string();
+                if (dir_name == "Default" || dir_name.starts_with("Profile "))
+                    && !candidate_names.contains(&dir_name)
+                {
+                    candidate_names.push(dir_name);
+                }
+            }
+        }
+
+        // 2. Direct candidate probing (bypasses macOS Sequoia `read_dir` restriction on
+        //    `~/Library/Application Support/Google/Chrome` without needing Full Disk Access!)
+        if !candidate_names.iter().any(|n| n == "Default") {
+            candidate_names.push("Default".to_string());
+        }
+        for i in 1..=20 {
+            let p_name = format!("Profile {}", i);
+            if !candidate_names.contains(&p_name) {
+                candidate_names.push(p_name);
+            }
+        }
 
         let mut profiles = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = entry.file_name().to_string_lossy().to_string();
-            if dir_name != "Default" && !dir_name.starts_with("Profile ") {
-                continue;
-            }
+        for dir_name in candidate_names {
+            let path = chrome_base.join(&dir_name);
             let login_data = path.join("Login Data");
             let account_login_data = path.join("Login Data For Account");
-            if login_data.exists() || account_login_data.exists() {
+            let has_login = login_data.exists();
+            let has_account = account_login_data.exists();
+            if has_login || has_account {
                 profiles.push(ChromeProfileInfo {
                     profile_name: dir_name,
                     profile_dir: path,
-                    login_data_path: login_data.exists().then_some(login_data),
-                    account_login_data_path: account_login_data
-                        .exists()
-                        .then_some(account_login_data),
+                    login_data_path: has_login.then_some(login_data),
+                    account_login_data_path: has_account.then_some(account_login_data),
                 });
             }
         }
