@@ -145,6 +145,7 @@ pub struct QuickPushResponseDto {
 pub struct QuickPushStageResultDto {
     pub csv_path: String,
     pub pushed_count: usize,
+    pub auto_import_triggered: bool,
     pub message: String,
 }
 
@@ -203,6 +204,79 @@ fn fetch_latest_github_tag_blocking() -> Option<String> {
         Some(tag)
     } else {
         None
+    }
+}
+
+/// Sends a native macOS Notification Center banner (top-right) with sound.
+#[cfg(target_os = "macos")]
+fn send_macos_notification(title: &str, subtitle: &str, body: &str) {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\" subtitle \"{}\" sound name \"Glass\"",
+        esc(body),
+        esc(title),
+        esc(subtitle)
+    );
+    let _ = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .spawn();
+}
+
+/// Attempts to automatically drive Apple Passwords.app's `File -> Import Passwords from File...`
+/// dialog and navigate straight to `csv_path` on `/Volumes/PassyncRAM`.
+/// Returns `true` if Accessibility/System Events succeeded, or `false` to fall back gracefully.
+#[cfg(target_os = "macos")]
+fn trigger_apple_passwords_auto_import(csv_path: &str) -> bool {
+    let esc_path = csv_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        r#"
+tell application "Passwords" to activate
+delay 0.8
+tell application "System Events"
+    tell process "Passwords"
+        set frontmost to true
+        -- Click File -> Import Passwords from File... (localized-safe: look for "Import" or "İçe Aktar")
+        set fileMenu to menu 1 of menu bar item 3 of menu bar 1
+        set clickedImport to false
+        repeat with mi in (every menu item of fileMenu)
+            try
+                set mName to name of mi
+                if mName contains "Import Passwords" or mName contains "Parolaları İçe Aktar" or mName contains "Import" then
+                    click mi
+                    set clickedImport to true
+                    exit repeat
+                end if
+            end try
+        end repeat
+        if not clickedImport then
+            return "NO_MENU"
+        end if
+        delay 0.7
+        -- Open "Go to Folder" sheet (Cmd+Shift+G) inside the file picker and type the RAM-disk CSV path
+        keystroke "g" using {{command down, shift down}}
+        delay 0.45
+        keystroke "{path}"
+        delay 0.25
+        key code 36
+        delay 0.45
+        -- Confirm file selection (Return) to trigger Apple's native Touch ID / Import confirmation
+        key code 36
+        return "OK"
+    end tell
+end tell
+"#,
+        path = esc_path
+    );
+
+    match std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            out.status.success() && stdout.trim() == "OK"
+        }
+        Err(_) => false,
     }
 }
 
@@ -767,10 +841,11 @@ fn quick_push_to_icloud(
     }
 
     let csv_path_str = csv_path.to_string_lossy().to_string();
+    let mut auto_import_triggered = false;
 
     #[cfg(target_os = "macos")]
     {
-        // Copy exact path to clipboard so ⌘⇧G in Passwords.app's File Import dialog pastes it instantly
+        // Always copy exact path to clipboard as instant fallback for ⌘⇧G -> ⌘V
         if let Ok(mut child) = std::process::Command::new("pbcopy")
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -781,24 +856,39 @@ fn quick_push_to_icloud(
             }
             let _ = child.wait();
         }
-        // Reveal the generated CSV in Finder and open Apple Passwords.app
-        let _ = std::process::Command::new("open")
-            .args(["-R", &csv_path_str])
-            .status();
-        let _ = ApplePasswordsProvider::open_passwords_app();
+
+        // Try 1-click auto-import into Apple Passwords.app (File -> Import -> RAM disk CSV)
+        auto_import_triggered = trigger_apple_passwords_auto_import(&csv_path_str);
+        if !auto_import_triggered {
+            // Graceful fallback when Accessibility is not enabled: reveal CSV and open Passwords.app
+            let _ = std::process::Command::new("open")
+                .args(["-R", &csv_path_str])
+                .status();
+            let _ = ApplePasswordsProvider::open_passwords_app();
+        }
     }
 
     let count = chosen.len();
     *state.staged_baseline_entries.lock().unwrap() = Some(chosen);
     refresh_tray_menu(&app);
 
+    let message = if auto_import_triggered {
+        format!(
+            "Auto-Import triggered for {} password(s)! Confirm Touch ID / Import in Apple Passwords, then click 'Done (Mark Synced)'.",
+            count
+        )
+    } else {
+        format!(
+            "Ready! {} password(s) written to RAM Disk & path copied to clipboard. In Apple Passwords: File → Import Passwords from File… (⌘⇧G → ⌘V) → Touch ID (or enable Accessibility for 1-click Auto-Import).",
+            count
+        )
+    };
+
     Ok(QuickPushStageResultDto {
         csv_path: csv_path_str,
         pushed_count: count,
-        message: format!(
-            "Ready! {} password(s) written to RAM Disk & path copied to clipboard. In Apple Passwords: File → Import Passwords from File... (⌘⇧G → Paste) → Touch ID, then click 'Done (Mark Synced)'.",
-            count
-        ),
+        auto_import_triggered,
+        message,
     })
 }
 
@@ -1126,6 +1216,11 @@ fn open_external_deep_link(target: String, domain: Option<String>) -> Result<(),
                 .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
                 .status()
                 .map_err(|e| e.to_string())?;
+        } else if target == "accessibility" {
+            std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                .status()
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -1411,12 +1506,20 @@ fn main() {
             // 1. Start real-time FSEvents watcher on Chrome SQLite databases (replaces cron job)
             let handle = app.handle().clone();
             if let Ok(watcher) = passync_core::ChromeWatcher::start(
-                Duration::from_secs(2),
+                Duration::from_secs(3),
                 move |changed_path| {
                     let _ = handle.emit(
                         "chrome-db-changed",
                         changed_path.to_string_lossy().to_string(),
                     );
+                    #[cfg(target_os = "macos")]
+                    {
+                        send_macos_notification(
+                            "passync",
+                            "Chrome Password Change Detected",
+                            "A password was added or updated in Chrome. Open passync to push it to iCloud Passwords.",
+                        );
+                    }
                     refresh_tray_menu(&handle);
                 },
             ) {

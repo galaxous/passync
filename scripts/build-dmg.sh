@@ -64,6 +64,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>passync uses Apple Events to open Apple Passwords import dialogs and send macOS desktop notifications when Chrome passwords change.</string>
 </dict>
 </plist>
 EOF

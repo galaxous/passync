@@ -73,6 +73,7 @@ interface QuickPushResponseDto {
 interface QuickPushStageResultDto {
   csv_path: string;
   pushed_count: number;
+  auto_import_triggered: boolean;
   message: string;
 }
 
@@ -451,7 +452,7 @@ export default function App() {
   };
 
   const openDeepLink = async (
-    target: "apple" | "chrome" | "chrome_settings" | "ramdisk" | "fda",
+    target: "apple" | "chrome" | "chrome_settings" | "ramdisk" | "fda" | "accessibility",
     domain?: string
   ) => {
     try {
@@ -694,21 +695,37 @@ export default function App() {
                 <div className="font-semibold text-emerald-400 text-sm flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4" />
                   <span>
-                    {qpStaged.pushed_count} Password(s) Ready in RAM Disk — Path Copied to Clipboard!
+                    {qpStaged.auto_import_triggered
+                      ? `Auto-Import Triggered for ${qpStaged.pushed_count} Password(s)!`
+                      : `${qpStaged.pushed_count} Password(s) Ready in RAM Disk — Path Copied to Clipboard!`}
                   </span>
                 </div>
-                <p className="text-slate-300">
-                  In <strong>Apple Passwords</strong>: click{" "}
-                  <code>File → Import Passwords from File…</code>, press{" "}
-                  <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-white">
-                    ⌘⇧G
-                  </kbd>{" "}
-                  →{" "}
-                  <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-white">
-                    ⌘V
-                  </kbd>{" "}
-                  → Confirm with <strong>Touch ID</strong>.
-                </p>
+                {qpStaged.auto_import_triggered ? (
+                  <p className="text-slate-300">
+                    Confirm the <strong>Touch ID / Import</strong> dialog in{" "}
+                    <strong>Apple Passwords</strong>, then click{" "}
+                    <strong>Done (Mark Synced & Clean RAM)</strong>.
+                  </p>
+                ) : (
+                  <p className="text-slate-300">
+                    In <strong>Apple Passwords</strong>: click{" "}
+                    <code>File → Import Passwords from File…</code>, press{" "}
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-white">
+                      ⌘⇧G
+                    </kbd>{" "}
+                    →{" "}
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-white">
+                      ⌘V
+                    </kbd>{" "}
+                    → Confirm with <strong>Touch ID</strong>.{" "}
+                    <button
+                      onClick={() => openDeepLink("accessibility")}
+                      className="text-sky-400 underline hover:text-sky-300 ml-1"
+                    >
+                      Enable 1-Click Auto-Import (Accessibility)
+                    </button>
+                  </p>
+                )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button

@@ -25,6 +25,9 @@ impl ChromeWatcher {
         let profiles = ChromeProvider::discover_profiles();
         let mut targets: Vec<PathBuf> = Vec::new();
         for p in profiles {
+            // Watch the profile directory itself (catches Login Data-journal / atomic renames)
+            // AND the SQLite files directly as fallback.
+            targets.push(p.profile_dir);
             if let Some(ld) = p.login_data_path {
                 targets.push(ld);
             }
