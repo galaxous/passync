@@ -74,9 +74,11 @@ interface QuickPushResponseDto {
 interface QuickPushStageResultDto {
   csv_path: string;
   pushed_count: number;
+  updated_in_place_count: number;
   csv_import_count: number;
   changed_skipped_count: number;
   auto_import_triggered: boolean;
+  auto_committed: boolean;
   message: string;
 }
 
@@ -321,14 +323,20 @@ export default function App() {
       const res = await invoke<QuickPushStageResultDto>("quick_push_to_icloud", {
         selectedIds,
       });
-      if (res.pushed_count > 0) {
-        setQpStaged(res);
+      if (res.auto_committed) {
+        // 1-click sync completed & baseline committed automatically — refresh list immediately!
+        setQpStaged(null);
+        await loadQuickPushList(selectedProfile);
         setBanner({ type: "success", text: res.message });
+      } else if (res.csv_import_count > 0 && !res.auto_import_triggered) {
+        setQpStaged(res);
+        setBanner({ type: "info", text: res.message });
+        await refreshStatus(selectedProfile);
       } else {
         setQpStaged(null);
         setBanner({ type: "info", text: res.message });
+        await refreshStatus(selectedProfile);
       }
-      await refreshStatus(selectedProfile);
     } catch (e: any) {
       setBanner({ type: "error", text: String(e) });
     } finally {

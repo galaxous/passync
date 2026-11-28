@@ -18,7 +18,7 @@ typedef struct {
 typedef struct {
     int32_t code;              // 0=OK, 1=NEED_ACCESSIBILITY, 2=TIMEOUT_LOCKED, 3=LAUNCH_FAILED, 4=UI_FAILED
     int32_t updated_in_place;  // number of existing entries updated directly in-place
-    int32_t imported_via_csv;  // 1 if CSV import was driven, 0 otherwise
+    int32_t imported_via_csv;  // 1 if CSV import completed cleanly, 0 otherwise
     uint64_t updated_mask;     // bit i = 1 if updates[i] was updated in-place (for i < 64)
     char *message;             // heap-allocated UTF-8 message (freed via passync_bridge_free_result)
 } PassyncBridgeResult;
@@ -78,11 +78,6 @@ static BOOL ax_press(AXUIElementRef el) {
     return AXUIElementPerformAction(el, kAXPressAction) == kAXErrorSuccess;
 }
 
-static BOOL ax_set_string(AXUIElementRef el, CFStringRef attr, NSString *value) {
-    if (!el || !value) return NO;
-    return AXUIElementSetAttributeValue(el, attr, (__bridge CFTypeRef)value) == kAXErrorSuccess;
-}
-
 static BOOL ax_set_bool(AXUIElementRef el, CFStringRef attr, BOOL value) {
     if (!el) return NO;
     return AXUIElementSetAttributeValue(el, attr, value ? kCFBooleanTrue : kCFBooleanFalse) == kAXErrorSuccess;
@@ -104,6 +99,28 @@ static void post_key_hid(CGKeyCode keyCode, CGEventFlags flags) {
         CFRelease(up);
     }
     if (src) CFRelease(src);
+}
+
+/// Pastes text into the currently focused AppKit/SwiftUI text field via temporary pasteboard,
+/// triggering real `controlTextDidChange:` / SwiftUI `@State` updates across all keyboard layouts,
+/// then immediately restores the user's previous clipboard contents.
+static void paste_text_preserving_clipboard(NSString *text) {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSString *prevClip = [pb stringForType:NSPasteboardTypeString];
+
+    [pb clearContents];
+    [pb setString:text forType:NSPasteboardTypeString];
+    sleep_ms(50);
+
+    post_key_hid(0 /* 'a' */, kCGEventFlagMaskCommand);
+    sleep_ms(60);
+    post_key_hid(9 /* 'v' */, kCGEventFlagMaskCommand);
+    sleep_ms(160);
+
+    [pb clearContents];
+    if (prevClip) {
+        [pb setString:prevClip forType:NSPasteboardTypeString];
+    }
 }
 
 static BOOL str_contains_any_ci(NSString *haystack, NSArray<NSString *> *needles) {
@@ -128,57 +145,74 @@ static BOOL str_equals_any_ci(NSString *haystack, NSArray<NSString *> *needles) 
     return NO;
 }
 
-/// Scans Passwords.app's menu bar for the "Import Passwords from File..." menu item (locale-aware).
-static AXUIElementRef find_import_menu_item(AXUIElementRef appEl) {
+/// Finds a menu item in Passwords.app's menu bar matching any of the given keywords (or exact titles).
+static AXUIElementRef find_menu_item_matching(AXUIElementRef appEl, NSArray<NSString *> *exactTitles, NSArray<NSString *> *containsKeywords) {
     id menuBarObj = ax_copy_attr(appEl, kAXMenuBarAttribute);
     if (!menuBarObj) return NULL;
     AXUIElementRef menuBar = (__bridge AXUIElementRef)menuBarObj;
 
-    NSArray<NSString *> *importKeywords = @[
-        @"import passwords",
-        @"parolaları içe aktar",
-        @"parolaları aktar",
-        @"importar contraseñas",
-        @"importer des mots de passe",
-        @"passwörter importieren",
-        @"importa password",
-        @"パスワードを読み込む",
-        @"导入密码",
-        @"匯入密碼",
-        @"암호 가져오기",
-        @"импорт паролей",
-        @"importar senhas",
-        @"wachtwoorden importeren",
-        @"importera lösenord"
-    ];
-    NSArray<NSString *> *fallbackKeywords = @[@"import", @"içe aktar"];
-
     NSArray *topItems = ax_children(menuBar);
-    AXUIElementRef fallbackMatch = NULL;
+    AXUIElementRef containsMatch = NULL;
 
     for (id topObj in topItems) {
         AXUIElementRef topItem = (__bridge AXUIElementRef)topObj;
-        NSArray *subMenus = ax_children(topItem);
-        for (id menuObj in subMenus) {
+        for (id menuObj in ax_children(topItem)) {
             AXUIElementRef menu = (__bridge AXUIElementRef)menuObj;
-            NSArray *items = ax_children(menu);
-            for (id itemObj in items) {
+            for (id itemObj in ax_children(menu)) {
                 AXUIElementRef item = (__bridge AXUIElementRef)itemObj;
                 NSString *title = ax_string_attr(item, kAXTitleAttribute);
-                if (!title) continue;
-                if (str_contains_any_ci(title, importKeywords)) {
-                    if (fallbackMatch) CFRelease(fallbackMatch);
+                if (!title || title.length == 0) continue;
+                if (exactTitles && str_equals_any_ci(title, exactTitles)) {
+                    if (containsMatch) CFRelease(containsMatch);
                     CFRetain(item);
                     return item;
                 }
-                if (!fallbackMatch && str_contains_any_ci(title, fallbackKeywords)) {
+                if (!containsMatch && containsKeywords && str_contains_any_ci(title, containsKeywords)) {
                     CFRetain(item);
-                    fallbackMatch = item;
+                    containsMatch = item;
                 }
             }
         }
     }
-    return fallbackMatch;
+    return containsMatch;
+}
+
+static AXUIElementRef find_import_menu_item(AXUIElementRef appEl) {
+    return find_menu_item_matching(
+        appEl,
+        @[@"Import Passwords from File…", @"Import Passwords…", @"Parolaları Dosyadan İçe Aktar…", @"Parolaları İçe Aktar…"],
+        @[
+            @"import passwords", @"parolaları içe aktar", @"parolaları dosyadan",
+            @"importar contraseñas", @"importer des mots de passe", @"passwörter importieren",
+            @"importa password", @"パスワードを読み込む", @"导入密码"
+        ]
+    );
+}
+
+static BOOL press_menu_item(AXUIElementRef appEl, NSArray<NSString *> *exactTitles, NSArray<NSString *> *containsKeywords) {
+    AXUIElementRef item = find_menu_item_matching(appEl, exactTitles, containsKeywords);
+    if (!item) return NO;
+    BOOL ok = ax_bool_attr(item, kAXEnabledAttribute) && ax_press(item);
+    CFRelease(item);
+    return ok;
+}
+
+/// Ensures Passwords.app has an open window (if running in background with 0 windows, opens New Window).
+static void ensure_passwords_window_open(NSRunningApplication *pwApp, AXUIElementRef appEl) {
+    [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    id winsObj = ax_copy_attr(appEl, kAXWindowsAttribute);
+    NSUInteger winCount = [winsObj isKindOfClass:[NSArray class]] ? [(NSArray *)winsObj count] : 0;
+    if (winCount == 0) {
+        if (!press_menu_item(appEl, @[@"New Window", @"Yeni Pencere", @"Neues Fenster", @"Nouvelle fenêtre"], nil)) {
+            NSURL *appURL = [NSURL fileURLWithPath:@"/System/Applications/Passwords.app"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:appURL.path]) {
+                NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+                cfg.activates = YES;
+                [[NSWorkspace sharedWorkspace] openApplicationAtURL:appURL configuration:cfg completionHandler:nil];
+            }
+        }
+        sleep_ms(400);
+    }
 }
 
 /// Bounded-depth BFS search in AX tree matching a predicate block.
@@ -202,8 +236,7 @@ static AXUIElementRef find_ax_element(AXUIElementRef root, int maxDepth, int max
         }
         if (depth >= maxDepth) continue;
 
-        NSArray *kids = ax_children(el);
-        for (id kid in kids) {
+        for (id kid in ax_children(el)) {
             [queue addObject:kid];
             [depths addObject:@(depth + 1)];
         }
@@ -244,7 +277,7 @@ static NSString *collect_subtree_text(AXUIElementRef root, int maxDepth, int max
 }
 
 /// Finds an open NSOpenPanel / AXSheet / AXDialog owned by Passwords.app.
-static AXUIElementRef find_open_panel(AXUIElementRef appEl) {
+static AXUIElementRef find_active_sheet_or_dialog(AXUIElementRef appEl) {
     id windowsObj = ax_copy_attr(appEl, kAXWindowsAttribute);
     if (![windowsObj isKindOfClass:[NSArray class]]) return NULL;
     NSArray *windows = (NSArray *)windowsObj;
@@ -253,35 +286,27 @@ static AXUIElementRef find_open_panel(AXUIElementRef appEl) {
         AXUIElementRef win = (__bridge AXUIElementRef)winObj;
         // 1. Check sheets attached to main window
         id sheetsObj = ax_copy_attr(win, CFSTR("AXSheets"));
-        if ([sheetsObj isKindOfClass:[NSArray class]]) {
-            for (id sheetObj in (NSArray *)sheetsObj) {
-                AXUIElementRef sheet = (__bridge AXUIElementRef)sheetObj;
-                id defBtn = ax_copy_attr(sheet, kAXDefaultButtonAttribute);
-                if (defBtn) {
-                    CFRetain(sheet);
-                    return sheet;
-                }
-            }
+        if ([sheetsObj isKindOfClass:[NSArray class]] && [(NSArray *)sheetsObj count] > 0) {
+            AXUIElementRef sheet = (__bridge AXUIElementRef)[(NSArray *)sheetsObj lastObject];
+            CFRetain(sheet);
+            return sheet;
         }
-        // 2. Check standalone NSOpenPanel window (subrole AXDialog or identifier open-panel)
+        // 2. Check standalone dialog / open panel window
         NSString *subrole = ax_string_attr(win, kAXSubroleAttribute);
         NSString *ident = ax_string_attr(win, kAXIdentifierAttribute);
         if ([subrole isEqualToString:@"AXDialog"] ||
             [subrole isEqualToString:@"AXSystemDialog"] ||
+            [subrole isEqualToString:@"AXSheet"] ||
             (ident && [[ident lowercaseString] containsString:@"open"])) {
-            id defBtn = ax_copy_attr(win, kAXDefaultButtonAttribute);
-            if (defBtn) {
-                CFRetain(win);
-                return win;
-            }
+            CFRetain(win);
+            return win;
         }
     }
     return NULL;
 }
 
-/// Finds the Go-to-Folder text field / combo box inside an open panel (or its nested sheet/popover).
+/// Finds the Go-to-Folder text field / combo box after Cmd+Shift+G inside NSOpenPanel.
 static AXUIElementRef find_go_to_folder_field(AXUIElementRef appEl, AXUIElementRef panel) {
-    // Check focused UI element first — macOS automatically focuses the Go to Folder path field!
     id focusedObj = ax_copy_attr(appEl, kAXFocusedUIElementAttribute);
     if (focusedObj) {
         AXUIElementRef focused = (__bridge AXUIElementRef)focusedObj;
@@ -293,8 +318,6 @@ static AXUIElementRef find_go_to_folder_field(AXUIElementRef appEl, AXUIElementR
             return focused;
         }
     }
-
-    // Also search sheets of panel or children of panel
     if (panel) {
         id sheetsObj = ax_copy_attr(panel, CFSTR("AXSheets"));
         if ([sheetsObj isKindOfClass:[NSArray class]]) {
@@ -312,8 +335,26 @@ static AXUIElementRef find_go_to_folder_field(AXUIElementRef appEl, AXUIElementR
     return NULL;
 }
 
-/// Attempts to update a single existing credential IN-PLACE inside Passwords.app (zero destructive delete).
-static BOOL try_update_entry_in_place(AXUIElementRef appEl, pid_t pid, NSString *host, NSString *username, NSString *newPassword) {
+/// Updates a single existing credential IN-PLACE inside Passwords.app using native menu items:
+/// View -> All, Edit -> Search, select matching row, Edit -> Edit Current Item, update password, Save!
+static BOOL try_update_entry_in_place(NSRunningApplication *pwApp, AXUIElementRef appEl, NSString *host, NSString *username, NSString *newPassword) {
+    [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+
+    // 1. View -> All, then Edit -> Search (real menu items, zero shortcut ambiguity)
+    if (!press_menu_item(appEl, @[@"All", @"Tümü", @"Alle", @"Tout", @"Todo"], nil)) {
+        post_key_hid(18 /* '1' */, kCGEventFlagMaskCommand);
+    }
+    sleep_ms(180);
+
+    if (!press_menu_item(appEl, @[@"Search", @"Ara", @"Suchen", @"Rechercher", @"Buscar"], nil)) {
+        post_key_hid(3 /* 'f' */, kCGEventFlagMaskCommand);
+    }
+    sleep_ms(220);
+
+    // 2. Paste domain into focused Search field (triggers SwiftUI @State search binding!)
+    paste_text_preserving_clipboard(host);
+    sleep_ms(550);
+
     id winObj = ax_copy_attr(appEl, kAXFocusedWindowAttribute);
     if (!winObj) {
         id wins = ax_copy_attr(appEl, kAXWindowsAttribute);
@@ -324,37 +365,18 @@ static BOOL try_update_entry_in_place(AXUIElementRef appEl, pid_t pid, NSString 
     if (!winObj) return NO;
     AXUIElementRef mainWin = (__bridge AXUIElementRef)winObj;
 
-    // 1. Cmd+1 ("All") then Cmd+F (focus Search)
-    post_key_hid(18 /* '1' */, kCGEventFlagMaskCommand);
-    sleep_ms(180);
-    post_key_hid(3 /* 'f' */, kCGEventFlagMaskCommand);
-    sleep_ms(220);
-
-    // 2. Locate Search field and set value directly (no clipboard!)
-    AXUIElementRef searchField = find_ax_element(mainWin, 10, 250, ^BOOL(AXUIElementRef el) {
-        NSString *subrole = ax_string_attr(el, kAXSubroleAttribute);
-        if ([subrole isEqualToString:@"AXSearchField"]) return YES;
-        NSString *role = ax_string_attr(el, kAXRoleAttribute);
-        if ([role isEqualToString:@"AXTextField"] && ax_bool_attr(el, kAXFocusedAttribute)) return YES;
-        return NO;
-    });
-    if (!searchField) return NO;
-
-    ax_set_string(searchField, kAXValueAttribute, host);
-    // Trigger search filter update if needed
-    sleep_ms(550);
-
-    // 3. Find the matching row inside AXOutline / AXTable / AXList (bounded — never entire contents!)
+    // 3. Find the matching row in the filtered list (bounded BFS — never hangs!)
     NSString *lowerHost = [host lowercaseString];
     NSString *lowerUser = [username lowercaseString];
 
     AXUIElementRef matchedRow = NULL;
     for (int attempt = 0; attempt < 10 && !matchedRow; attempt++) {
-        matchedRow = find_ax_element(mainWin, 12, 450, ^BOOL(AXUIElementRef el) {
+        matchedRow = find_ax_element(mainWin, 14, 500, ^BOOL(AXUIElementRef el) {
             NSString *role = ax_string_attr(el, kAXRoleAttribute);
             if (![role isEqualToString:@"AXRow"] &&
                 ![role isEqualToString:@"AXCell"] &&
-                ![role isEqualToString:@"AXGroup"]) {
+                ![role isEqualToString:@"AXGroup"] &&
+                ![role isEqualToString:@"AXButton"]) {
                 return NO;
             }
             NSString *txt = [collect_subtree_text(el, 4, 24) lowercaseString];
@@ -363,68 +385,69 @@ static BOOL try_update_entry_in_place(AXUIElementRef appEl, pid_t pid, NSString 
             BOOL hasHost = [txt containsString:lowerHost];
             return hasUser && hasHost;
         });
-        if (!matchedRow) sleep_ms(180);
+        if (!matchedRow) sleep_ms(160);
     }
 
     if (!matchedRow) {
-        ax_set_string(searchField, kAXValueAttribute, @"");
-        CFRelease(searchField);
+        // Clear search before returning
+        if (press_menu_item(appEl, @[@"Search", @"Ara"], nil)) {
+            sleep_ms(100);
+            post_key_hid(0 /* 'a' */, kCGEventFlagMaskCommand);
+            post_key_hid(51 /* Delete */, 0);
+        }
         return NO;
     }
 
-    // Select the row
+    // Select the matched row
     ax_set_bool(matchedRow, kAXSelectedAttribute, YES);
     ax_press(matchedRow);
     CFRelease(matchedRow);
-    sleep_ms(350);
+    sleep_ms(320);
 
-    // 4. Find & press "Edit" / "Düzenle" button in detail pane
-    NSArray<NSString *> *editLabels = @[@"Edit", @"Düzenle", @"Bearbeiten", @"Modifier", @"Editar", @"Modifica", @"編集", @"编辑", @"편집"];
-    AXUIElementRef editBtn = NULL;
-    for (int attempt = 0; attempt < 12 && !editBtn; attempt++) {
-        editBtn = find_ax_element(mainWin, 12, 450, ^BOOL(AXUIElementRef el) {
-            NSString *role = ax_string_attr(el, kAXRoleAttribute);
-            if (![role isEqualToString:@"AXButton"]) return NO;
-            NSString *title = ax_string_attr(el, kAXTitleAttribute);
-            NSString *desc = ax_string_attr(el, kAXDescriptionAttribute);
-            return (str_equals_any_ci(title, editLabels) || str_equals_any_ci(desc, editLabels)) &&
+    // 4. Invoke Edit -> Edit Current Item (native Passwords.app menu item!)
+    BOOL enteredEdit = press_menu_item(
+        appEl,
+        @[@"Edit Current Item", @"Mevcut Öğeyi Düzenle", @"Aktuelles Objekt bearbeiten"],
+        @[@"edit current", @"öğeyi düzenle"]
+    );
+    if (!enteredEdit) {
+        // Fallback: find "Edit" button in detail pane
+        NSArray<NSString *> *editLabels = @[@"Edit", @"Düzenle", @"Bearbeiten", @"Modifier", @"Editar"];
+        AXUIElementRef editBtn = find_ax_element(mainWin, 12, 450, ^BOOL(AXUIElementRef el) {
+            if (![ax_string_attr(el, kAXRoleAttribute) isEqualToString:@"AXButton"]) return NO;
+            NSString *t = ax_string_attr(el, kAXTitleAttribute);
+            NSString *d = ax_string_attr(el, kAXDescriptionAttribute);
+            return (str_equals_any_ci(t, editLabels) || str_equals_any_ci(d, editLabels)) &&
                    ax_bool_attr(el, kAXEnabledAttribute);
         });
-        if (!editBtn) sleep_ms(150);
+        if (editBtn) {
+            enteredEdit = ax_press(editBtn);
+            CFRelease(editBtn);
+        }
     }
 
-    if (!editBtn) {
-        ax_set_string(searchField, kAXValueAttribute, @"");
-        CFRelease(searchField);
+    if (!enteredEdit) {
         return NO;
     }
-
-    ax_press(editBtn);
-    CFRelease(editBtn);
 
     // 5. Wait for "Save" / "Kaydet" button to appear
     NSArray<NSString *> *saveLabels = @[@"Save", @"Kaydet", @"Sichern", @"Enregistrer", @"Guardar", @"Salva", @"保存", @"저장"];
     AXUIElementRef saveBtn = NULL;
-    for (int attempt = 0; attempt < 14 && !saveBtn; attempt++) {
+    for (int attempt = 0; attempt < 15 && !saveBtn; attempt++) {
         saveBtn = find_ax_element(mainWin, 12, 450, ^BOOL(AXUIElementRef el) {
-            NSString *role = ax_string_attr(el, kAXRoleAttribute);
-            if (![role isEqualToString:@"AXButton"]) return NO;
-            NSString *title = ax_string_attr(el, kAXTitleAttribute);
-            NSString *desc = ax_string_attr(el, kAXDescriptionAttribute);
-            return str_equals_any_ci(title, saveLabels) || str_equals_any_ci(desc, saveLabels);
+            if (![ax_string_attr(el, kAXRoleAttribute) isEqualToString:@"AXButton"]) return NO;
+            NSString *t = ax_string_attr(el, kAXTitleAttribute);
+            NSString *d = ax_string_attr(el, kAXDescriptionAttribute);
+            return str_equals_any_ci(t, saveLabels) || str_equals_any_ci(d, saveLabels);
         });
-        if (!saveBtn) sleep_ms(150);
+        if (!saveBtn) sleep_ms(140);
     }
 
-    if (!saveBtn) {
-        ax_set_string(searchField, kAXValueAttribute, @"");
-        CFRelease(searchField);
-        return NO;
-    }
+    if (!saveBtn) return NO;
 
-    // 6. Locate Password field in edit mode
+    // 6. Locate Password field in edit mode and paste new password (triggers SwiftUI state change!)
     NSArray<NSString *> *pwKeywords = @[@"password", @"parola", @"passwort", @"mot de passe", @"contraseña", @"パスワード", @"密码", @"암호"];
-    AXUIElementRef pwField = find_ax_element(mainWin, 12, 500, ^BOOL(AXUIElementRef el) {
+    AXUIElementRef pwField = find_ax_element(mainWin, 14, 500, ^BOOL(AXUIElementRef el) {
         NSString *role = ax_string_attr(el, kAXRoleAttribute);
         NSString *subrole = ax_string_attr(el, kAXSubroleAttribute);
         if (![role isEqualToString:@"AXTextField"]) return NO;
@@ -446,38 +469,18 @@ static BOOL try_update_entry_in_place(AXUIElementRef appEl, pid_t pid, NSString 
         ax_press(pwField);
         sleep_ms(120);
 
-        BOOL setOk = ax_set_string(pwField, kAXValueAttribute, newPassword);
-        sleep_ms(180);
+        paste_text_preserving_clipboard(newPassword);
+        sleep_ms(200);
 
-        // If SwiftUI/Catalyst did not enable Save via AXValue set, fallback to temporary pasteboard + restore
-        if (!setOk || !ax_bool_attr(saveBtn, kAXEnabledAttribute)) {
-            NSPasteboard *pb = [NSPasteboard generalPasteboard];
-            NSString *prevClip = [pb stringForType:NSPasteboardTypeString];
-            [pb clearContents];
-            [pb setString:newPassword forType:NSPasteboardTypeString];
-
-            post_key_hid(0 /* 'a' */, kCGEventFlagMaskCommand);
-            sleep_ms(80);
-            post_key_hid(9 /* 'v' */, kCGEventFlagMaskCommand);
-            sleep_ms(220);
-
-            [pb clearContents];
-            if (prevClip) {
-                [pb setString:prevClip forType:NSPasteboardTypeString];
-            }
-        }
-
-        // Wait up to 1.5s for Save button to become enabled, then press Save
-        for (int w = 0; w < 10; w++) {
+        for (int w = 0; w < 12; w++) {
             if (ax_bool_attr(saveBtn, kAXEnabledAttribute)) {
                 if (ax_press(saveBtn)) {
                     saved = YES;
                 }
                 break;
             }
-            sleep_ms(150);
+            sleep_ms(140);
         }
-
         if (saved) {
             sleep_ms(450);
         }
@@ -485,9 +488,14 @@ static BOOL try_update_entry_in_place(AXUIElementRef appEl, pid_t pid, NSString 
     }
 
     CFRelease(saveBtn);
-    ax_set_string(searchField, kAXValueAttribute, @"");
-    CFRelease(searchField);
-    (void)pid;
+
+    // Clear search box cleanly
+    if (press_menu_item(appEl, @[@"Search", @"Ara"], nil)) {
+        sleep_ms(100);
+        post_key_hid(0 /* 'a' */, kCGEventFlagMaskCommand);
+        post_key_hid(51 /* Delete */, 0);
+        sleep_ms(120);
+    }
     return saved;
 }
 
@@ -519,14 +527,14 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
     @autoreleasepool {
         PassyncBridgeResult res = {0, 0, 0, 0, NULL};
 
-        // 0. Check Accessibility permission first (prompts native macOS dialog if missing)
+        // 0. Verify Accessibility permission (prompts native macOS dialog if missing)
         if (!passync_ax_is_trusted(true)) {
             res.code = 1;
             res.message = dup_nsstring(@"Accessibility permission required for passync. Enable passync in System Settings -> Privacy & Security -> Accessibility, then retry.");
             return res;
         }
 
-        // 1. Launch / activate Apple Passwords.app
+        // 1. Launch / activate Apple Passwords.app & guarantee a window is open (triggers Touch ID!)
         emit_progress(progress_cb, progress_ctx, @"launching", @"Opening Apple Passwords…");
 
         NSRunningApplication *pwApp = [[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.Passwords"] firstObject];
@@ -561,7 +569,6 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             return res;
         }
 
-        [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
         pid_t pid = pwApp.processIdentifier;
         AXUIElementRef appEl = AXUIElementCreateApplication(pid);
         if (!appEl) {
@@ -569,6 +576,8 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             res.message = dup_nsstring(@"Failed to attach Accessibility handle to Apple Passwords.");
             return res;
         }
+
+        ensure_passwords_window_open(pwApp, appEl);
 
         // 2. Wait for Touch ID unlock (event-driven poll on Import menu item enabled state)
         emit_progress(progress_cb, progress_ctx, @"waiting_touch_id", @"Confirm Touch ID in Apple Passwords to unlock…");
@@ -598,9 +607,9 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             return res;
         }
 
-        emit_progress(progress_cb, progress_ctx, @"unlocked", @"Touch ID verified — syncing into iCloud Passwords…");
+        emit_progress(progress_cb, progress_ctx, @"unlocked", @"Touch ID verified — syncing directly into iCloud Passwords…");
 
-        // 3. Non-destructive in-place updates for existing entries (if requested)
+        // 3. Non-destructive In-Place updates for existing (`~ Changed`) entries
         for (size_t i = 0; i < updates_len; i++) {
             NSString *host = updates[i].host ? [NSString stringWithUTF8String:updates[i].host] : @"";
             NSString *user = updates[i].username ? [NSString stringWithUTF8String:updates[i].username] : @"";
@@ -609,8 +618,7 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
 
             emit_progress(progress_cb, progress_ctx, @"updating_entry",
                           [NSString stringWithFormat:@"Updating %@ (%@) in iCloud Passwords…", host, user]);
-            [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-            if (try_update_entry_in_place(appEl, pid, host, user, pass)) {
+            if (try_update_entry_in_place(pwApp, appEl, host, user, pass)) {
                 res.updated_in_place++;
                 if (i < 64) {
                     res.updated_mask |= (1ULL << i);
@@ -618,15 +626,14 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             }
         }
 
-        // 4. Deterministic CSV Import via NSOpenPanel (when csv_path is provided)
+        // 4. Deterministic 1-Click CSV Import (`+ New` entries) via NSOpenPanel + preserved clipboard paste
         if (csv_path && strlen(csv_path) > 0) {
             NSString *csvStr = [NSString stringWithUTF8String:csv_path];
-            emit_progress(progress_cb, progress_ctx, @"opening_import", @"Opening Apple Passwords CSV Import dialog…");
+            emit_progress(progress_cb, progress_ctx, @"opening_import", @"Opening Apple Passwords CSV Import…");
 
             [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
             sleep_ms(120);
 
-            // Re-fetch import menu item in case UI refreshed after in-place edits
             CFRelease(importItem);
             importItem = find_import_menu_item(appEl);
             if (!importItem || !ax_press(importItem)) {
@@ -641,7 +648,7 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             AXUIElementRef panel = NULL;
             for (int w = 0; w < 80 && !panel; w++) {
                 sleep_ms(100);
-                panel = find_open_panel(appEl);
+                panel = find_active_sheet_or_dialog(appEl);
             }
             if (!panel) {
                 CFRelease(importItem);
@@ -658,41 +665,27 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             sleep_ms(120);
             post_key_hid(5 /* 'g' */, kCGEventFlagMaskCommand | kCGEventFlagMaskShift);
 
-            // Wait up to 5s for Go-to-Folder text field
+            // Wait up to 5s for Go-to-Folder text field to focus
             AXUIElementRef pathField = NULL;
             for (int w = 0; w < 60 && !pathField; w++) {
                 sleep_ms(80);
                 pathField = find_go_to_folder_field(appEl, panel);
             }
-            if (!pathField) {
-                CFRelease(panel);
-                CFRelease(importItem);
-                CFRelease(appEl);
-                res.code = 4;
-                res.message = dup_nsstring(@"Go-to-Folder path field did not appear inside Apple Passwords file picker.");
-                return res;
+            if (pathField) {
+                ax_set_bool(pathField, kAXFocusedAttribute, YES);
+                CFRelease(pathField);
             }
+            sleep_ms(100);
 
-            // Set exact RAM-disk CSV path directly via AXValue (zero clipboard clobber, any keyboard layout!)
-            if (!ax_set_string(pathField, kAXValueAttribute, csvStr)) {
-                // Safe fallback: temporary pasteboard + immediate restore
-                NSPasteboard *pb = [NSPasteboard generalPasteboard];
-                NSString *prevClip = [pb stringForType:NSPasteboardTypeString];
-                [pb clearContents];
-                [pb setString:csvStr forType:NSPasteboardTypeString];
-                post_key_hid(9 /* 'v' */, kCGEventFlagMaskCommand);
-                sleep_ms(150);
-                [pb clearContents];
-                if (prevClip) [pb setString:prevClip forType:NSPasteboardTypeString];
-            }
-            CFRelease(pathField);
+            // Paste exact RAM-disk CSV path (triggers AppKit Go-to-Folder text change + restores user clipboard!)
+            paste_text_preserving_clipboard(csvStr);
             sleep_ms(180);
 
             // Press Return to navigate NSOpenPanel to /Volumes/PassyncRAM/import_to_apple.csv
             post_key_hid(36 /* Return */, 0);
-            sleep_ms(450);
+            sleep_ms(500);
 
-            // Wait up to 5s for NSOpenPanel's Default button ("Import" / "Open" / "İçe Aktar") to be enabled and press it
+            // Wait up to 5s for NSOpenPanel's Default button ("Import" / "Open" / "İçe Aktar") to be enabled & press it
             BOOL pressedOpen = NO;
             for (int w = 0; w < 50; w++) {
                 id defBtnObj = ax_copy_attr(panel, kAXDefaultButtonAttribute);
@@ -708,33 +701,40 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
             CFRelease(panel);
 
             if (!pressedOpen) {
-                // Fallback: press Return on active file picker
                 post_key_hid(36 /* Return */, 0);
             }
 
-            // Watch briefly for Apple Passwords' post-selection confirmation dialog ("Import" / "İçe Aktar")
-            emit_progress(progress_cb, progress_ctx, @"confirming_import", @"Confirming import in Apple Passwords…");
-            NSArray<NSString *> *confirmLabels = @[
+            // Watch up to 12s for Apple Passwords' post-import confirmation / completion sheets ("Import", "OK", "Done")
+            emit_progress(progress_cb, progress_ctx, @"confirming_import", @"Completing import in Apple Passwords…");
+            NSArray<NSString *> *actionBtnLabels = @[
                 @"Import", @"Import Passwords", @"Import Anyway", @"Continue",
-                @"İçe Aktar", @"Parolaları İçe Aktar", @"Devam"
+                @"OK", @"Done", @"Close",
+                @"İçe Aktar", @"Parolaları İçe Aktar", @"Devam", @"Tamam", @"Bitti", @"Kapat"
             ];
-            for (int w = 0; w < 25; w++) {
-                sleep_ms(150);
-                AXUIElementRef confirmSheet = find_open_panel(appEl);
-                if (confirmSheet) {
-                    AXUIElementRef confirmBtn = find_ax_element(confirmSheet, 6, 80, ^BOOL(AXUIElementRef el) {
-                        NSString *role = ax_string_attr(el, kAXRoleAttribute);
-                        if (![role isEqualToString:@"AXButton"]) return NO;
-                        NSString *title = ax_string_attr(el, kAXTitleAttribute);
-                        return str_equals_any_ci(title, confirmLabels) && ax_bool_attr(el, kAXEnabledAttribute);
+            int confirmedSteps = 0;
+            for (int w = 0; w < 60; w++) {
+                sleep_ms(200);
+                AXUIElementRef sheet = find_active_sheet_or_dialog(appEl);
+                if (sheet) {
+                    AXUIElementRef btn = find_ax_element(sheet, 6, 80, ^BOOL(AXUIElementRef el) {
+                        if (![ax_string_attr(el, kAXRoleAttribute) isEqualToString:@"AXButton"]) return NO;
+                        NSString *t = ax_string_attr(el, kAXTitleAttribute);
+                        return str_equals_any_ci(t, actionBtnLabels) && ax_bool_attr(el, kAXEnabledAttribute);
                     });
-                    if (confirmBtn) {
-                        ax_press(confirmBtn);
-                        CFRelease(confirmBtn);
-                        CFRelease(confirmSheet);
-                        break;
+                    if (btn) {
+                        ax_press(btn);
+                        CFRelease(btn);
+                        confirmedSteps++;
+                        CFRelease(sheet);
+                        sleep_ms(350);
+                        // Wait briefly to see if a second summary sheet ("Imported X passwords -> OK") appears
+                        if (confirmedSteps >= 2) break;
+                        continue;
                     }
-                    CFRelease(confirmSheet);
+                    CFRelease(sheet);
+                } else if (confirmedSteps > 0) {
+                    // Sheet closed cleanly after confirmation!
+                    break;
                 }
             }
 
@@ -744,7 +744,7 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
         CFRelease(importItem);
         CFRelease(appEl);
 
-        emit_progress(progress_cb, progress_ctx, @"done", @"Sync delivered to Apple Passwords!");
+        emit_progress(progress_cb, progress_ctx, @"done", @"Synced directly into iCloud Passwords!");
         res.code = 0;
         res.message = dup_nsstring(@"OK");
         return res;
