@@ -224,10 +224,8 @@ fn send_native_notification(app: &AppHandle, title: &str, body: &str) {
 /// item becomes enabled before clicking it.
 /// Returns `Ok(())` on success or `Err(reason)` with the exact Accessibility / Automation error.
 #[cfg(target_os = "macos")]
-fn trigger_apple_passwords_auto_import(csv_path: &str) -> Result<(), String> {
-    let esc_path = csv_path.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        r#"
+fn trigger_apple_passwords_auto_import(_csv_path: &str) -> Result<(), String> {
+    let script = r#"
 tell application "Passwords" to activate
 tell application "System Events"
     -- Wait up to 15 seconds for Passwords.app to unlock via Touch ID and enable the Import menu item
@@ -266,10 +264,10 @@ tell application "System Events"
         click importMenuItem
         delay 0.8
         -- Open "Go to Folder" sheet (Cmd+Shift+G) inside the file picker
-        keystroke "g" using {{command down, shift down}}
+        keystroke "g" using {command down, shift down}
         delay 0.5
-        -- Paste from clipboard (Cmd+V) so non-ASCII keyboard layouts / Turkish Q work 100% reliably!
-        keystroke "v" using {{command down}}
+        -- Paste from clipboard (Cmd+V) so non-ASCII keyboard layouts / Turkish Q work reliably
+        keystroke "v" using {command down}
         delay 0.35
         key code 36
         delay 0.6
@@ -278,12 +276,10 @@ tell application "System Events"
     end tell
     return "OK"
 end tell
-"#,
-        path = esc_path
-    );
+"#;
 
     let out = std::process::Command::new("osascript")
-        .args(["-e", &script])
+        .args(["-e", script])
         .output()
         .map_err(|e| e.to_string())?;
 
