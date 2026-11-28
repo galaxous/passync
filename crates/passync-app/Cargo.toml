@@ -17,6 +17,9 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2.0", features = [] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.0"
+
 [dependencies]
 passync-core = { path = "../passync-core" }
 anyhow.workspace = true
@@ -24,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 tauri = { version = "2.1", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-autostart = "2.0"
 tauri-plugin-notification = "2.0"

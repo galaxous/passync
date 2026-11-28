@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apple_bridge;
+
+use apple_bridge::{AppleImportProgressEvent, UpdateTarget};
 use passync_core::{
     ApplePasswordsProvider, ChromeProvider, ConflictReason, CredentialEntry, DuplicateWarning,
     EntryKey, EphemeralRamDisk, MergeAction, MergePlan, MergeSummary, ProviderSource,
@@ -57,6 +60,7 @@ pub struct AppStatusDto {
     pub staged_baseline_count: usize,
     pub watcher_active: bool,
     pub available_update_tag: Option<String>,
+    pub accessibility_granted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +150,8 @@ pub struct QuickPushResponseDto {
 pub struct QuickPushStageResultDto {
     pub csv_path: String,
     pub pushed_count: usize,
+    pub csv_import_count: usize,
+    pub changed_skipped_count: usize,
     pub auto_import_triggered: bool,
     pub message: String,
 }
@@ -218,91 +224,47 @@ fn send_native_notification(app: &AppHandle, title: &str, body: &str) {
         .show();
 }
 
-/// Attempts to automatically drive Apple Passwords.app's `File -> Import Passwords from File...`
-/// dialog and navigate straight to `csv_path` on `/Volumes/PassyncRAM`.
-/// Waits up to 15 seconds for the user to unlock Passwords.app via Touch ID so the Import menu
-/// item becomes enabled before clicking it.
-/// Returns `Ok(())` on success or `Err(reason)` with the exact Accessibility / Automation error.
+/// Copies `text` to the macOS pasteboard via `pbcopy`.
 #[cfg(target_os = "macos")]
-fn trigger_apple_passwords_auto_import(_csv_path: &str) -> Result<(), String> {
-    let script = r#"
-tell application "Passwords" to activate
-tell application "System Events"
-    -- Wait up to 15 seconds for Passwords.app to unlock via Touch ID and enable the Import menu item
-    set importMenuItem to missing value
-    repeat 30 times
-        try
-            tell process "Passwords"
-                set frontmost to true
-                set fileMenu to menu 1 of menu bar item 3 of menu bar 1
-                repeat with mi in (every menu item of fileMenu)
-                    try
-                        set mName to name of mi
-                        if (mName contains "Import Passwords" or mName contains "Parolaları İçe Aktar" or mName contains "Import") and (enabled of mi is true) then
-                            set importMenuItem to mi
-                            exit repeat
-                        end if
-                    end try
-                end repeat
-            end tell
-        on error errMsg number errNum
-            if errNum is -1719 or errNum is -25211 or errMsg contains "assistive" then
-                return "NEED_ACCESSIBILITY:" & errMsg
-            end if
-        end try
-        if importMenuItem is not missing value then
-            exit repeat
-        end if
-        delay 0.5
-    end repeat
-
-    if importMenuItem is missing value then
-        return "TIMEOUT_LOCKED"
-    end if
-
-    tell process "Passwords"
-        click importMenuItem
-        delay 0.8
-        -- Open "Go to Folder" sheet (Cmd+Shift+G) inside the file picker
-        keystroke "g" using {command down, shift down}
-        delay 0.5
-        -- Paste from clipboard (Cmd+V) so non-ASCII keyboard layouts / Turkish Q work reliably
-        keystroke "v" using {command down}
-        delay 0.35
-        key code 36
-        delay 0.6
-        -- Confirm file selection (Return) to trigger Apple's native Import confirmation
-        key code 36
-    end tell
-    return "OK"
-end tell
-"#;
-
-    let out = std::process::Command::new("osascript")
-        .args(["-e", script])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-
-    if out.status.success() && stdout == "OK" {
-        Ok(())
-    } else if stdout.starts_with("NEED_ACCESSIBILITY")
-        || stderr.contains("assistive")
-        || stderr.contains("1002")
-        || stderr.contains("-1719")
-        || stderr.contains("-1743")
+fn copy_to_macos_clipboard(text: &str) {
+    if let Ok(mut child) = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
     {
-        Err(format!(
-            "Accessibility/Automation permission required for passync ({})",
-            if !stderr.is_empty() { stderr } else { stdout }
-        ))
-    } else if stdout == "TIMEOUT_LOCKED" {
-        Err("Timed out waiting for Apple Passwords to unlock via Touch ID (15s).".to_string())
-    } else {
-        Err(format!("Auto-import could not complete ({} {})", stdout, stderr))
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
     }
+}
+
+/// Runs the native in-process macOS `AXUIElement` bridge on a blocking worker thread,
+/// streaming live `apple-import-progress` events to the Tauri frontend so the UI stays
+/// responsive while waiting for Touch ID unlock and driving Apple Passwords.app.
+async fn run_native_apple_bridge(
+    app: AppHandle,
+    csv_path: Option<String>,
+    updates: Vec<UpdateTarget>,
+    touch_id_timeout_sec: i32,
+) -> Result<apple_bridge::BridgeOutcome, apple_bridge::BridgeError> {
+    tokio::task::spawn_blocking(move || {
+        apple_bridge::apply_to_apple_passwords(
+            csv_path.as_deref(),
+            &updates,
+            touch_id_timeout_sec,
+            |ev: AppleImportProgressEvent| {
+                let _ = app.emit("apple-import-progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| apple_bridge::BridgeError::UiFailed(format!("Worker thread failed: {}", e)))?
+}
+
+#[tauri::command]
+fn request_accessibility_permission() -> bool {
+    apple_bridge::is_accessibility_trusted(true)
 }
 
 fn attach_ramdisk_watcher(app: &AppHandle, mount_point: PathBuf) {
@@ -686,6 +648,7 @@ fn get_app_status(
         staged_baseline_count,
         watcher_active,
         available_update_tag,
+        accessibility_granted: apple_bridge::is_accessibility_trusted(false),
     })
 }
 
@@ -819,13 +782,14 @@ fn load_chrome_quick_push(
 }
 
 /// Option B One-Click Bulk Push (`Chrome -> iCloud`):
-/// 1. Silently mounts `/Volumes/PassyncRAM` in memory if not already mounted.
-/// 2. Writes ONLY the user-selected Chrome entries to `/Volumes/PassyncRAM/import_to_apple.csv`.
-/// 3. Copies the RAM-disk CSV path to clipboard (`pbcopy`), reveals it in Finder (`open -R`),
-///    and brings Apple `Passwords.app` to the front so the user only needs to Import + Touch ID.
-/// 4. Stages those selected entries for incremental baseline upsert when the user clicks "Done".
+/// 1. Separates selected Chrome entries into `+ New` (not in baseline) vs `~ Changed` (already in iCloud).
+///    Apple Passwords CSV importer only adds NEW accounts and rejects already-saved `(domain, username)` pairs.
+/// 2. Writes ONLY `+ New` entries to `/Volumes/PassyncRAM/import_to_apple.csv` and drives 1-click native
+///    `AXUIElement` CSV Auto-Import into Apple `Passwords.app` after Touch ID unlock.
+/// 3. Stages ONLY the `+ New` entries for baseline commit, and returns `changed_skipped_count` so the UI
+///    clearly guides the user to use each `~ Changed in Chrome` row's `Copy Password & Open iCloud` -> `Mark Synced` flow.
 #[tauri::command]
-fn quick_push_to_icloud(
+async fn quick_push_to_icloud(
     app: AppHandle,
     state: State<'_, AppSessionState>,
     selected_ids: Vec<String>,
@@ -848,6 +812,37 @@ fn quick_push_to_icloud(
         return Err("None of the selected entries were found in the current Chrome list.".to_string());
     }
 
+    // Separate already-synced/updated entries (~ Changed) from brand-new entries (+ New)
+    let (changed_entries, new_entries): (Vec<CredentialEntry>, Vec<CredentialEntry>) =
+        match ZeroKnowledgeStateStore::open(&default_state_db_path()) {
+            Ok(store) => {
+                let baseline = store.load_all_records().unwrap_or_default();
+                chosen
+                    .iter()
+                    .cloned()
+                    .partition(|e| baseline.contains_key(&store.hash_entry_key(&e.key)))
+            }
+            Err(_) => (Vec::new(), chosen.clone()),
+        };
+
+    let changed_skipped_count = changed_entries.len();
+
+    // If user selected ONLY `~ Changed in Chrome` entries, don't run CSV import (Apple rejects duplicates).
+    if new_entries.is_empty() {
+        return Ok(QuickPushStageResultDto {
+            csv_path: String::new(),
+            pushed_count: 0,
+            csv_import_count: 0,
+            changed_skipped_count,
+            auto_import_triggered: false,
+            message: format!(
+                "Apple Passwords CSV import only adds new accounts ({} selected item(s) already exist in iCloud). For each '~ Changed in Chrome' row below, click 'Copy Password & Open iCloud', paste into Apple Passwords, then click 'Mark Synced'.",
+                changed_skipped_count
+            ),
+        });
+    }
+
+    // Mount ephemeral RAM disk and write ONLY `+ New` entries strictly in RAM
     let mut new_mount_point: Option<PathBuf> = None;
     let csv_path = {
         let mut guard = state.ramdisk.lock().unwrap();
@@ -856,71 +851,164 @@ fn quick_push_to_icloud(
             new_mount_point = Some(rd.mount_point().to_path_buf());
             *guard = Some(rd);
         }
-        let rd = guard.as_ref().unwrap();
-        let out_path = rd.apple_import_csv_path();
-        ApplePasswordsProvider::write_csv_file(&out_path, &chosen).map_err(|e| e.to_string())?;
+        let out_path = guard.as_ref().unwrap().apple_import_csv_path();
+        ApplePasswordsProvider::write_csv_file(&out_path, &new_entries)
+            .map_err(|e| e.to_string())?;
         out_path
     };
     if let Some(mp) = new_mount_point {
         attach_ramdisk_watcher(&app, mp);
     }
-
     let csv_path_str = csv_path.to_string_lossy().to_string();
 
-    #[cfg(target_os = "macos")]
-    let (auto_import_triggered, auto_import_error) = {
-        // Always copy exact path to clipboard (used by both auto-import Cmd+V and manual fallback)
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
+    let (auto_import_triggered, auto_import_error) =
+        match run_native_apple_bridge(app.clone(), Some(csv_path_str.clone()), Vec::new(), 60).await
         {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(csv_path_str.as_bytes());
+            Ok(_) => (true, None),
+            Err(err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    copy_to_macos_clipboard(&csv_path_str);
+                    let _ = std::process::Command::new("open")
+                        .args(["-R", &csv_path_str])
+                        .status();
+                    let _ = ApplePasswordsProvider::open_passwords_app();
+                }
+                (false, Some(err.to_string()))
             }
-            let _ = child.wait();
-        }
+        };
 
-        // Try 1-click auto-import into Apple Passwords.app (waits up to 15s for Touch ID unlock!)
-        match trigger_apple_passwords_auto_import(&csv_path_str) {
-            Ok(()) => (true, None),
-            Err(err_reason) => {
-                // Graceful fallback when Accessibility is not enabled: reveal CSV and open Passwords.app
-                let _ = std::process::Command::new("open")
-                    .args(["-R", &csv_path_str])
-                    .status();
-                let _ = ApplePasswordsProvider::open_passwords_app();
-                (false, Some(err_reason))
-            }
-        }
-    };
-
-    #[cfg(not(target_os = "macos"))]
-    let (auto_import_triggered, auto_import_error): (bool, Option<String>) = (false, None);
-
-    let count = chosen.len();
-    *state.staged_baseline_entries.lock().unwrap() = Some(chosen);
+    let count = new_entries.len();
+    *state.staged_baseline_entries.lock().unwrap() = Some(new_entries);
     refresh_tray_menu(&app);
+
+    let changed_note = if changed_skipped_count > 0 {
+        format!(
+            " Note: {} '~ Changed in Chrome' entry(ies) were omitted from CSV because Apple Passwords CSV import only adds new accounts — update them using each row's 'Copy Password & Open iCloud' → 'Mark Synced' buttons.",
+            changed_skipped_count
+        )
+    } else {
+        String::new()
+    };
 
     let message = if auto_import_triggered {
         format!(
-            "Auto-Import selected {} password(s) in Apple Passwords! Click 'Import' / confirm Touch ID, then click 'Done (Mark Synced)'.",
-            count
+            "Native Auto-Import delivered {} new password(s) to Apple Passwords! Confirm Touch ID / Import, then click 'Done (Mark Synced)'.{}",
+            count, changed_note
         )
     } else {
         format!(
-            "Ready ({} password(s) in RAM Disk, path copied). Auto-import skipped: {}. Use File → Import Passwords from File… (⌘⇧G → ⌘V) or grant Accessibility permission.",
+            "Ready ({} new password(s) in RAM Disk, path copied). Auto-import skipped: {}. Use File → Import Passwords from File… (⌘⇧G → ⌘V) or grant Accessibility permission.{}",
             count,
-            auto_import_error.unwrap_or_else(|| "Accessibility not granted".to_string())
+            auto_import_error.unwrap_or_else(|| "Accessibility not granted".to_string()),
+            changed_note
         )
     };
 
     Ok(QuickPushStageResultDto {
         csv_path: csv_path_str,
         pushed_count: count,
+        csv_import_count: count,
+        changed_skipped_count,
         auto_import_triggered,
         message,
     })
+}
+
+/// Copies a single Chrome entry's updated password to the macOS clipboard and brings Apple
+/// Passwords.app to the front so the user can update an existing iCloud entry in 1 click.
+#[tauri::command]
+fn copy_password_and_open_icloud(
+    state: State<'_, AppSessionState>,
+    item_id: String,
+) -> Result<String, String> {
+    let all_chrome = state.last_chrome_entries.lock().unwrap();
+    let entry = all_chrome
+        .iter()
+        .find(|e| format!("qp:{}:{}", e.key.display_domain(), e.key.username) == item_id)
+        .ok_or_else(|| "Selected entry not found in current Chrome list.".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        copy_to_macos_clipboard(entry.password());
+        let _ = ApplePasswordsProvider::open_passwords_app();
+    }
+
+    Ok(format!(
+        "Copied updated password for {} ({}) to clipboard & opened Apple Passwords. Paste it there, then click 'Mark Synced'.",
+        entry.key.display_domain(),
+        entry.key.username
+    ))
+}
+
+/// Updates a single Chrome entry's keyed BLAKE3 hash in `state.sqlite` baseline after the user
+/// manually pasted the updated password into Apple Passwords.app.
+#[tauri::command]
+fn mark_single_entry_synced(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+    item_id: String,
+) -> Result<CommitBaselineResultDto, String> {
+    let entry = {
+        let all_chrome = state.last_chrome_entries.lock().unwrap();
+        all_chrome
+            .iter()
+            .find(|e| format!("qp:{}:{}", e.key.display_domain(), e.key.username) == item_id)
+            .cloned()
+            .ok_or_else(|| "Selected entry not found in current Chrome list.".to_string())?
+    };
+
+    let store =
+        ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
+    store.upsert_entry(&entry).map_err(|e| e.to_string())?;
+    let total_baseline = store.baseline_count().map_err(|e| e.to_string())?;
+
+    refresh_tray_menu(&app);
+
+    Ok(CommitBaselineResultDto {
+        committed_baseline_count: total_baseline,
+        ramdisk_unmounted: false,
+        message: format!(
+            "Marked {} ({}) as synced in Zero-Knowledge Baseline (total tracked: {}).",
+            entry.key.display_domain(),
+            entry.key.username,
+            total_baseline
+        ),
+    })
+}
+
+/// Drives Apple Passwords.app via the native `AXUIElement` bridge to import the already-staged
+/// `/Volumes/PassyncRAM/import_to_apple.csv` from Full 2-Way Sync after Touch ID unlock.
+#[tauri::command]
+async fn auto_import_staged_apple_csv(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+) -> Result<String, String> {
+    let csv_path = {
+        let guard = state.ramdisk.lock().unwrap();
+        let rd = guard
+            .as_ref()
+            .ok_or_else(|| "Ephemeral RAM Disk is not mounted. Stage sync first.".to_string())?;
+        let p = rd.apple_import_csv_path();
+        if !p.exists() {
+            return Err("No staged Apple Passwords CSV found on /Volumes/PassyncRAM.".to_string());
+        }
+        p.to_string_lossy().to_string()
+    };
+
+    match run_native_apple_bridge(app, Some(csv_path.clone()), Vec::new(), 60).await {
+        Ok(_) => Ok(
+            "Native Auto-Import delivered the staged delta CSV to Apple Passwords! Confirm any Apple prompt, then click 'Confirm Import & Commit Baseline'."
+                .to_string(),
+        ),
+        Err(err) => {
+            #[cfg(target_os = "macos")]
+            {
+                copy_to_macos_clipboard(&csv_path);
+            }
+            Err(err.to_string())
+        }
+    }
 }
 
 /// Incrementally upserts ONLY the pushed entries into `state.sqlite` (preserving all other
@@ -1659,6 +1747,10 @@ fn main() {
             unmount_ramdisk_session,
             load_chrome_quick_push,
             quick_push_to_icloud,
+            copy_password_and_open_icloud,
+            mark_single_entry_synced,
+            auto_import_staged_apple_csv,
+            request_accessibility_permission,
             commit_quick_push_baseline,
             compute_three_way_diff,
             stage_sync_plan,
