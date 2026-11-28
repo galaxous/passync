@@ -80,6 +80,12 @@ mod ffi {
             progress_cb: Option<PassyncProgressCallback>,
             progress_ctx: *mut c_void,
         ) -> PassyncBridgeResult;
+        pub fn passync_export_from_apple_passwords(
+            dest_csv_path: *const c_char,
+            touch_id_timeout_sec: i32,
+            progress_cb: Option<PassyncProgressCallback>,
+            progress_ctx: *mut c_void,
+        ) -> PassyncBridgeResult;
         pub fn passync_bridge_free_result(res: PassyncBridgeResult);
     }
 }
@@ -222,6 +228,97 @@ where
         let _ = (csv_path, updates, touch_id_timeout_sec, &mut on_progress);
         Err(BridgeError::UiFailed(
             "Apple Passwords bridge is only available on macOS.".to_string(),
+        ))
+    }
+}
+
+/// Drives Apple Passwords.app via native `AXUIElement` to export all passwords directly into
+/// `dest_csv_path` on `/Volumes/PassyncRAM` after Touch ID unlock.
+pub fn export_from_apple_passwords<F>(
+    dest_csv_path: &str,
+    touch_id_timeout_sec: i32,
+    mut on_progress: F,
+) -> Result<BridgeOutcome, BridgeError>
+where
+    F: FnMut(AppleImportProgressEvent),
+{
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void, CStr, CString};
+
+        struct CallbackCtx<'a, F: FnMut(AppleImportProgressEvent)> {
+            cb: &'a mut F,
+        }
+
+        extern "C" fn trampoline<F: FnMut(AppleImportProgressEvent)>(
+            stage: *const c_char,
+            detail: *const c_char,
+            ctx: *mut c_void,
+        ) {
+            if ctx.is_null() {
+                return;
+            }
+            let wrapper = unsafe { &mut *(ctx as *mut CallbackCtx<F>) };
+            let stage_str = if stage.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(stage).to_string_lossy().into_owned() }
+            };
+            let detail_str = if detail.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(detail).to_string_lossy().into_owned() }
+            };
+            (wrapper.cb)(AppleImportProgressEvent {
+                stage: stage_str,
+                detail: detail_str,
+            });
+        }
+
+        let dest_cstr = CString::new(dest_csv_path)
+            .map_err(|e| BridgeError::UiFailed(format!("Invalid destination path: {}", e)))?;
+        let mut ctx = CallbackCtx {
+            cb: &mut on_progress,
+        };
+
+        let raw = unsafe {
+            ffi::passync_export_from_apple_passwords(
+                dest_cstr.as_ptr(),
+                touch_id_timeout_sec,
+                Some(trampoline::<F>),
+                &mut ctx as *mut CallbackCtx<F> as *mut c_void,
+            )
+        };
+
+        let msg = if raw.message.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(raw.message).to_string_lossy().into_owned() }
+        };
+        let code = raw.code;
+        unsafe {
+            ffi::passync_bridge_free_result(raw);
+        }
+
+        match code {
+            0 => Ok(BridgeOutcome {
+                updated_in_place: 0,
+                imported_via_csv: false,
+                updated_mask: 0,
+                message: msg,
+            }),
+            1 => Err(BridgeError::NeedAccessibility(msg)),
+            2 => Err(BridgeError::TimeoutLocked(msg)),
+            3 => Err(BridgeError::LaunchFailed(msg)),
+            _ => Err(BridgeError::UiFailed(msg)),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dest_csv_path, touch_id_timeout_sec, &mut on_progress);
+        Err(BridgeError::UiFailed(
+            "Apple Passwords export bridge is only available on macOS.".to_string(),
         ))
     }
 }

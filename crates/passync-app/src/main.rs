@@ -1133,6 +1133,50 @@ fn commit_quick_push_baseline(
     })
 }
 
+/// 1-Click Full 2-Way Sync Discovery (`iCloud <-> Chrome`):
+/// 1. Silently mounts `/Volumes/PassyncRAM` if not already mounted.
+/// 2. Drives Apple `Passwords.app` via native `AXUIElement` (`File -> Export All Passwords to File...`)
+///    to save directly into `/Volumes/PassyncRAM/apple_export.csv` after Touch ID unlock.
+/// 3. Immediately computes and returns the full 12-case 3-Way Diff against live Chrome SQLite!
+#[tauri::command]
+async fn auto_export_and_compare_two_way(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+    profile: String,
+) -> Result<UiDiffResponseDto, String> {
+    let mut new_mount_point: Option<PathBuf> = None;
+    let export_path = {
+        let mut guard = state.ramdisk.lock().unwrap();
+        if guard.is_none() {
+            let rd = EphemeralRamDisk::mount_default().map_err(|e| e.to_string())?;
+            new_mount_point = Some(rd.mount_point().to_path_buf());
+            *guard = Some(rd);
+        }
+        guard.as_ref().unwrap().apple_export_csv_path()
+    };
+    if let Some(mp) = new_mount_point {
+        attach_ramdisk_watcher(&app, mp);
+    }
+    let export_path_str = export_path.to_string_lossy().to_string();
+
+    let app_clone = app.clone();
+    let export_path_for_worker = export_path_str.clone();
+    tokio::task::spawn_blocking(move || {
+        apple_bridge::export_from_apple_passwords(
+            &export_path_for_worker,
+            60,
+            |ev: AppleImportProgressEvent| {
+                let _ = app_clone.emit("apple-import-progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Export worker failed: {}", e))?
+    .map_err(|e| e.to_string())?;
+
+    compute_three_way_diff(app, state, profile, Some(export_path_str), None)
+}
+
 #[tauri::command]
 fn compute_three_way_diff(
     app: AppHandle,
@@ -1828,6 +1872,7 @@ fn main() {
             copy_password_and_open_icloud,
             mark_single_entry_synced,
             auto_import_staged_apple_csv,
+            auto_export_and_compare_two_way,
             request_accessibility_permission,
             commit_quick_push_baseline,
             compute_three_way_diff,

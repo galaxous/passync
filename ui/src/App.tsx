@@ -414,6 +414,33 @@ export default function App() {
   };
 
   // --- Full 2-Way Sync Handlers ---
+  const handleAutoExportAndCompare = async () => {
+    setLoading(true);
+    setBanner(null);
+    setStagedResult(null);
+    setSkippedIds({});
+    setAppleProgress({
+      stage: "launching",
+      detail: "Opening Apple Passwords — confirm Touch ID to auto-export & compare…",
+    });
+    try {
+      const res = await invoke<UiDiffResponseDto>("auto_export_and_compare_two_way", {
+        profile: selectedProfile,
+      });
+      setDiff(res);
+      setBanner({
+        type: "success",
+        text: `1-Click Export & Compare complete: ${res.apple_entry_count} iCloud ↔ ${res.chrome_entry_count} Chrome entries analyzed.`,
+      });
+      await refreshStatus(selectedProfile);
+    } catch (e: any) {
+      setBanner({ type: "error", text: String(e) });
+    } finally {
+      setLoading(false);
+      setAppleProgress(null);
+    }
+  };
+
   const handlePrepareAppleExport = async () => {
     setLoading(true);
     try {
@@ -1110,12 +1137,23 @@ export default function App() {
           <section className="px-6 py-3 bg-slate-900/30 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs">
               <button
+                onClick={handleAutoExportAndCompare}
+                disabled={loading}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1.5 shadow"
+                title="Automatically export iCloud Passwords to RAM Disk after Touch ID and run 3-way comparison in 1 click"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>1-Click Auto-Export iCloud &amp; Compare (Touch ID)</span>
+              </button>
+
+              <button
                 onClick={handlePrepareAppleExport}
                 disabled={loading}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium flex items-center gap-1.5"
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1.5"
+                title="Manual fallback: mount RAM disk and open Passwords.app"
               >
-                <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
-                <span>1. Export Apple CSV to RAM Disk</span>
+                <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                <span>Manual Export</span>
               </button>
 
               <span
