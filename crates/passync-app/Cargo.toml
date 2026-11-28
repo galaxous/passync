@@ -26,3 +26,4 @@ chrono.workspace = true
 dirs.workspace = true
 tauri = { version = "2.1", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-autostart = "2.0"
+tauri-plugin-notification = "2.0"

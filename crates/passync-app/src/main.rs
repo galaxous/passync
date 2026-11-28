@@ -17,6 +17,7 @@ use tauri::{
     AppHandle, Emitter, Manager, State,
 };
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_notification::NotificationExt;
 
 struct AppSessionState {
     ramdisk: Mutex<Option<EphemeralRamDisk>>,
@@ -207,76 +208,104 @@ fn fetch_latest_github_tag_blocking() -> Option<String> {
     }
 }
 
-/// Sends a native macOS Notification Center banner (top-right) with sound.
-#[cfg(target_os = "macos")]
-fn send_macos_notification(title: &str, subtitle: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "display notification \"{}\" with title \"{}\" subtitle \"{}\" sound name \"Glass\"",
-        esc(body),
-        esc(title),
-        esc(subtitle)
-    );
-    let _ = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .spawn();
+/// Sends a real native macOS Notification owned by `passync.app` (never opens Script Editor!).
+fn send_native_notification(app: &AppHandle, title: &str, body: &str) {
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show();
 }
 
 /// Attempts to automatically drive Apple Passwords.app's `File -> Import Passwords from File...`
 /// dialog and navigate straight to `csv_path` on `/Volumes/PassyncRAM`.
-/// Returns `true` if Accessibility/System Events succeeded, or `false` to fall back gracefully.
+/// Waits up to 15 seconds for the user to unlock Passwords.app via Touch ID so the Import menu
+/// item becomes enabled before clicking it.
+/// Returns `Ok(())` on success or `Err(reason)` with the exact Accessibility / Automation error.
 #[cfg(target_os = "macos")]
-fn trigger_apple_passwords_auto_import(csv_path: &str) -> bool {
+fn trigger_apple_passwords_auto_import(csv_path: &str) -> Result<(), String> {
     let esc_path = csv_path.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!(
         r#"
 tell application "Passwords" to activate
-delay 0.8
 tell application "System Events"
-    tell process "Passwords"
-        set frontmost to true
-        -- Click File -> Import Passwords from File... (localized-safe: look for "Import" or "İçe Aktar")
-        set fileMenu to menu 1 of menu bar item 3 of menu bar 1
-        set clickedImport to false
-        repeat with mi in (every menu item of fileMenu)
-            try
-                set mName to name of mi
-                if mName contains "Import Passwords" or mName contains "Parolaları İçe Aktar" or mName contains "Import" then
-                    click mi
-                    set clickedImport to true
-                    exit repeat
-                end if
-            end try
-        end repeat
-        if not clickedImport then
-            return "NO_MENU"
+    -- Wait up to 15 seconds for Passwords.app to unlock via Touch ID and enable the Import menu item
+    set importMenuItem to missing value
+    repeat 30 times
+        try
+            tell process "Passwords"
+                set frontmost to true
+                set fileMenu to menu 1 of menu bar item 3 of menu bar 1
+                repeat with mi in (every menu item of fileMenu)
+                    try
+                        set mName to name of mi
+                        if (mName contains "Import Passwords" or mName contains "Parolaları İçe Aktar" or mName contains "Import") and (enabled of mi is true) then
+                            set importMenuItem to mi
+                            exit repeat
+                        end if
+                    end try
+                end repeat
+            end tell
+        on error errMsg number errNum
+            if errNum is -1719 or errNum is -25211 or errMsg contains "assistive" then
+                return "NEED_ACCESSIBILITY:" & errMsg
+            end if
+        end try
+        if importMenuItem is not missing value then
+            exit repeat
         end if
-        delay 0.7
-        -- Open "Go to Folder" sheet (Cmd+Shift+G) inside the file picker and type the RAM-disk CSV path
+        delay 0.5
+    end repeat
+
+    if importMenuItem is missing value then
+        return "TIMEOUT_LOCKED"
+    end if
+
+    tell process "Passwords"
+        click importMenuItem
+        delay 0.8
+        -- Open "Go to Folder" sheet (Cmd+Shift+G) inside the file picker
         keystroke "g" using {{command down, shift down}}
-        delay 0.45
-        keystroke "{path}"
-        delay 0.25
+        delay 0.5
+        -- Paste from clipboard (Cmd+V) so non-ASCII keyboard layouts / Turkish Q work 100% reliably!
+        keystroke "v" using {{command down}}
+        delay 0.35
         key code 36
-        delay 0.45
-        -- Confirm file selection (Return) to trigger Apple's native Touch ID / Import confirmation
+        delay 0.6
+        -- Confirm file selection (Return) to trigger Apple's native Import confirmation
         key code 36
-        return "OK"
     end tell
+    return "OK"
 end tell
 "#,
         path = esc_path
     );
 
-    match std::process::Command::new("osascript")
+    let out = std::process::Command::new("osascript")
         .args(["-e", &script])
         .output()
+        .map_err(|e| e.to_string())?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if out.status.success() && stdout == "OK" {
+        Ok(())
+    } else if stdout.starts_with("NEED_ACCESSIBILITY")
+        || stderr.contains("assistive")
+        || stderr.contains("1002")
+        || stderr.contains("-1719")
+        || stderr.contains("-1743")
     {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            out.status.success() && stdout.trim() == "OK"
-        }
-        Err(_) => false,
+        Err(format!(
+            "Accessibility/Automation permission required for passync ({})",
+            if !stderr.is_empty() { stderr } else { stdout }
+        ))
+    } else if stdout == "TIMEOUT_LOCKED" {
+        Err("Timed out waiting for Apple Passwords to unlock via Touch ID (15s).".to_string())
+    } else {
+        Err(format!("Auto-import could not complete ({} {})", stdout, stderr))
     }
 }
 
@@ -841,11 +870,10 @@ fn quick_push_to_icloud(
     }
 
     let csv_path_str = csv_path.to_string_lossy().to_string();
-    let mut auto_import_triggered = false;
 
     #[cfg(target_os = "macos")]
-    {
-        // Always copy exact path to clipboard as instant fallback for ⌘⇧G -> ⌘V
+    let (auto_import_triggered, auto_import_error) = {
+        // Always copy exact path to clipboard (used by both auto-import Cmd+V and manual fallback)
         if let Ok(mut child) = std::process::Command::new("pbcopy")
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -857,16 +885,22 @@ fn quick_push_to_icloud(
             let _ = child.wait();
         }
 
-        // Try 1-click auto-import into Apple Passwords.app (File -> Import -> RAM disk CSV)
-        auto_import_triggered = trigger_apple_passwords_auto_import(&csv_path_str);
-        if !auto_import_triggered {
-            // Graceful fallback when Accessibility is not enabled: reveal CSV and open Passwords.app
-            let _ = std::process::Command::new("open")
-                .args(["-R", &csv_path_str])
-                .status();
-            let _ = ApplePasswordsProvider::open_passwords_app();
+        // Try 1-click auto-import into Apple Passwords.app (waits up to 15s for Touch ID unlock!)
+        match trigger_apple_passwords_auto_import(&csv_path_str) {
+            Ok(()) => (true, None),
+            Err(err_reason) => {
+                // Graceful fallback when Accessibility is not enabled: reveal CSV and open Passwords.app
+                let _ = std::process::Command::new("open")
+                    .args(["-R", &csv_path_str])
+                    .status();
+                let _ = ApplePasswordsProvider::open_passwords_app();
+                (false, Some(err_reason))
+            }
         }
-    }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let (auto_import_triggered, auto_import_error): (bool, Option<String>) = (false, None);
 
     let count = chosen.len();
     *state.staged_baseline_entries.lock().unwrap() = Some(chosen);
@@ -874,13 +908,14 @@ fn quick_push_to_icloud(
 
     let message = if auto_import_triggered {
         format!(
-            "Auto-Import triggered for {} password(s)! Confirm Touch ID / Import in Apple Passwords, then click 'Done (Mark Synced)'.",
+            "Auto-Import selected {} password(s) in Apple Passwords! Click 'Import' / confirm Touch ID, then click 'Done (Mark Synced)'.",
             count
         )
     } else {
         format!(
-            "Ready! {} password(s) written to RAM Disk & path copied to clipboard. In Apple Passwords: File → Import Passwords from File… (⌘⇧G → ⌘V) → Touch ID (or enable Accessibility for 1-click Auto-Import).",
-            count
+            "Ready ({} password(s) in RAM Disk, path copied). Auto-import skipped: {}. Use File → Import Passwords from File… (⌘⇧G → ⌘V) or grant Accessibility permission.",
+            count,
+            auto_import_error.unwrap_or_else(|| "Accessibility not granted".to_string())
         )
     };
 
@@ -1484,6 +1519,7 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_notification::init())
         .manage(AppSessionState {
             ramdisk: Mutex::new(None),
             ramdisk_watcher: Mutex::new(None),
@@ -1512,14 +1548,11 @@ fn main() {
                         "chrome-db-changed",
                         changed_path.to_string_lossy().to_string(),
                     );
-                    #[cfg(target_os = "macos")]
-                    {
-                        send_macos_notification(
-                            "passync",
-                            "Chrome Password Change Detected",
-                            "A password was added or updated in Chrome. Open passync to push it to iCloud Passwords.",
-                        );
-                    }
+                    send_native_notification(
+                        &handle,
+                        "Chrome Password Change Detected",
+                        "Open passync to push your updated Chrome password to iCloud Passwords.",
+                    );
                     refresh_tray_menu(&handle);
                 },
             ) {
