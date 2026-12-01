@@ -10,6 +10,18 @@ use zeroize::Zeroizing;
 pub const KEYCHAIN_SERVICE_NAME: &str = "com.galaxous.passync.state-key";
 pub const KEYCHAIN_ACCOUNT_NAME: &str = "passync-blake3-hmac";
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncHistoryRecord {
+    pub id: i64,
+    pub timestamp: i64,
+    pub direction: String,
+    pub browser: String,
+    pub profile: String,
+    pub added_count: usize,
+    pub updated_count: usize,
+    pub deleted_count: usize,
+}
+
 /// Snapshot of a single entry's keyed hashes stored in `state.sqlite`.
 /// Contains ZERO plaintext domain names, usernames, passwords, notes, or TOTP secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +83,16 @@ impl ZeroKnowledgeStateStore {
             CREATE TABLE IF NOT EXISTS sync_metadata (
                 meta_key TEXT PRIMARY KEY NOT NULL,
                 meta_value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                browser TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                added_count INTEGER NOT NULL,
+                updated_count INTEGER NOT NULL,
+                deleted_count INTEGER NOT NULL
             );",
         )?;
         Ok(())
@@ -118,6 +140,59 @@ impl ZeroKnowledgeStateStore {
         self.hash_entry_key(&entry.key) == record.key_hash
             && self.hash_password(entry) == record.password_hash
             && self.hash_metadata(entry) == record.metadata_hash
+    }
+
+    /// Records a zero-knowledge sync summary event (counts & metadata only — zero plaintext or domains).
+    pub fn record_sync_event(
+        &self,
+        direction: &str,
+        browser: &str,
+        profile: &str,
+        added_count: usize,
+        updated_count: usize,
+        deleted_count: usize,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_history (timestamp, direction, browser, profile, added_count, updated_count, deleted_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                Utc::now().timestamp(),
+                direction,
+                browser,
+                profile,
+                added_count as i64,
+                updated_count as i64,
+                deleted_count as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the most recent `limit` zero-knowledge sync history events (newest first).
+    pub fn load_sync_history(&self, limit: usize) -> Result<Vec<SyncHistoryRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, direction, browser, profile, added_count, updated_count, deleted_count
+             FROM sync_history
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(SyncHistoryRecord {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                direction: row.get(2)?,
+                browser: row.get(3)?,
+                profile: row.get(4)?,
+                added_count: row.get::<_, i64>(5)?.max(0) as usize,
+                updated_count: row.get::<_, i64>(6)?.max(0) as usize,
+                deleted_count: row.get::<_, i64>(7)?.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Checks whether only the password matches the baseline (useful when notes/TOTP were enriched).

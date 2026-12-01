@@ -4,10 +4,11 @@ mod apple_bridge;
 
 use apple_bridge::{AppleImportProgressEvent, UpdateTarget};
 use passync_core::{
-    ApplePasswordsProvider, ChromeProvider, ChromiumBrowser, ConflictReason, CredentialEntry,
-    DuplicateWarning, EntryKey, EphemeralRamDisk, HygieneAuditReport, MergeAction, MergePlan,
-    MergeSummary, PasswordHygieneAuditor, ProviderSource, RamDiskCsvStatus, RamDiskWatcher,
-    ResolveOptions, ThreeWayMerger, ZeroKnowledgeStateStore,
+    convert_vault_file, resolve_provider, ApplePasswordsProvider, ChromeProvider, ChromiumBrowser,
+    ConflictReason, CredentialEntry, DuplicateWarning, EntryKey, EphemeralRamDisk, FirefoxProvider,
+    HygieneAuditReport, MergeAction, MergePlan, MergeSummary, PasswordHygieneAuditor,
+    ProviderSource, RamDiskCsvStatus, RamDiskWatcher, ResolveOptions, SyncHistoryRecord,
+    ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,6 +173,24 @@ pub struct QuickPushStageResultDto {
 pub struct CommitBaselineResultDto {
     pub committed_baseline_count: usize,
     pub ramdisk_unmounted: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReportDto {
+    pub accessibility_granted: bool,
+    pub full_disk_access_granted: bool,
+    pub state_db_ready: bool,
+    pub ramdisk_mounted: bool,
+    pub installed_browsers: Vec<String>,
+    pub firefox_profiles_count: usize,
+    pub baseline_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConvertVaultResultDto {
+    pub converted_count: usize,
+    pub output_path: String,
     pub message: String,
 }
 
@@ -361,6 +380,13 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
         true,
         Some("CmdOrCtrl+O"),
     )?;
+    let quick_sync_now_item = MenuItem::with_id(
+        app,
+        "quick_sync_now",
+        "Quick Sync Pending to iCloud (Touch ID)...",
+        true,
+        Some("CmdOrCtrl+S"),
+    )?;
     let analyze_now_item = MenuItem::with_id(
         app,
         "analyze_now",
@@ -500,6 +526,7 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
             &subheader_item,
             &sep1,
             &open_diff_item,
+            &quick_sync_now_item,
             &analyze_now_item,
             &sep2,
             &ramdisk_status_item,
@@ -966,6 +993,16 @@ async fn quick_push_to_icloud(
                 }
             }
             if all_ok {
+                let active_b = state.active_browser.lock().unwrap().clone();
+                let active_p = state.active_profile.lock().unwrap().clone();
+                let _ = store.record_sync_event(
+                    "chrome->icloud",
+                    &active_b,
+                    &active_p,
+                    if csv_auto_ok { csv_import_count } else { 0 },
+                    updated_in_place_count,
+                    0,
+                );
                 auto_committed = true;
                 *state.staged_baseline_entries.lock().unwrap() = None;
                 *state.ramdisk_watcher.lock().unwrap() = None;
@@ -1072,6 +1109,9 @@ fn mark_single_entry_synced(
     let store =
         ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
     store.upsert_entry(&entry).map_err(|e| e.to_string())?;
+    let active_b = state.active_browser.lock().unwrap().clone();
+    let active_p = state.active_profile.lock().unwrap().clone();
+    let _ = store.record_sync_event("single-mark", &active_b, &active_p, 0, 1, 0);
     let total_baseline = store.baseline_count().map_err(|e| e.to_string())?;
 
     refresh_tray_menu(&app);
@@ -1468,13 +1508,163 @@ fn commit_staged_baseline(
 }
 
 /// Runs a strictly in-memory Password Hygiene Audit on the currently loaded browser vault
-/// using an ephemeral random BLAKE3 key (zero plaintext logged or persisted).
+/// using an ephemeral random BLAKE3 key (and optional HIBP k-Anonymity breach check).
 #[tauri::command]
-fn run_password_hygiene_audit(
+async fn run_password_hygiene_audit(
     state: State<'_, AppSessionState>,
+    breach_check: Option<bool>,
 ) -> Result<HygieneAuditReport, String> {
     let entries = state.last_chrome_entries.lock().unwrap().clone();
-    Ok(PasswordHygieneAuditor::audit(&entries))
+    let do_breach = breach_check.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        if do_breach {
+            PasswordHygieneAuditor::audit_with_breach_check(&entries)
+        } else {
+            PasswordHygieneAuditor::audit(&entries)
+        }
+    })
+    .await
+    .map_err(|e| format!("Audit worker failed: {}", e))
+}
+
+/// Converts a vault export file between ANY two of the 7 supported providers in memory.
+#[tauri::command]
+fn convert_vault_files(
+    from_provider: String,
+    to_provider: String,
+    input_path: String,
+    output_path: String,
+) -> Result<ConvertVaultResultDto, String> {
+    let count = convert_vault_file(
+        &from_provider,
+        &to_provider,
+        std::path::Path::new(&input_path),
+        std::path::Path::new(&output_path),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(ConvertVaultResultDto {
+        converted_count: count,
+        output_path: output_path.clone(),
+        message: format!(
+            "Converted {} credential(s) from {} → {} ({})",
+            count, from_provider, to_provider, output_path
+        ),
+    })
+}
+
+/// Generates a realistic 3-entry sample vault file on `/Volumes/PassyncRAM` for ANY of the 7
+/// supported providers so the user can test conversion & migration immediately in 1 click.
+#[tauri::command]
+fn generate_sample_provider_vault(
+    app: AppHandle,
+    state: State<'_, AppSessionState>,
+    provider_id: String,
+) -> Result<ConvertVaultResultDto, String> {
+    let mut new_mount_point: Option<PathBuf> = None;
+    let out_path = {
+        let mut guard = state.ramdisk.lock().unwrap();
+        if guard.is_none() {
+            let rd = EphemeralRamDisk::mount_default().map_err(|e| e.to_string())?;
+            new_mount_point = Some(rd.mount_point().to_path_buf());
+            *guard = Some(rd);
+        }
+        let rd = guard.as_ref().unwrap();
+        rd.mount_point()
+            .join(format!("sample_{}.csv", provider_id.trim().to_ascii_lowercase()))
+    };
+    if let Some(mp) = new_mount_point {
+        attach_ramdisk_watcher(&app, mp);
+    }
+
+    let sample_entries = vec![
+        CredentialEntry::new(
+            "GitHub Demo",
+            "https://github.com/login",
+            "demo-dev@example.com",
+            "Demo$trongPass2026!",
+            "Sample account with 2FA",
+            Some("otpauth://totp/GitHub:demo?secret=JBSWY3DPEHPK3PXP&issuer=GitHub".to_string()),
+        ),
+        CredentialEntry::new(
+            "Cloud Console Demo",
+            "https://console.cloud.example.com",
+            "ops@example.com",
+            "Cl0ud#VaultBridge99!",
+            "Production ops sample",
+            None,
+        ),
+        CredentialEntry::new(
+            "Forum Demo",
+            "https://community.example.org",
+            "galaxous-test",
+            "password",
+            "Intentionally weak sample for Hygiene Audit testing",
+            None,
+        ),
+    ];
+
+    let provider = resolve_provider(&provider_id).map_err(|e| e.to_string())?;
+    provider
+        .write_csv(&out_path, &sample_entries)
+        .map_err(|e| e.to_string())?;
+    let out_str = out_path.to_string_lossy().to_string();
+
+    Ok(ConvertVaultResultDto {
+        converted_count: sample_entries.len(),
+        output_path: out_str.clone(),
+        message: format!(
+            "Generated 3-entry {} sample vault in RAM Disk: {}",
+            provider.display_name(),
+            out_str
+        ),
+    })
+}
+
+/// Returns recent zero-knowledge sync history events (counts & timestamps only).
+#[tauri::command]
+fn get_sync_history(limit: Option<usize>) -> Result<Vec<SyncHistoryRecord>, String> {
+    let store =
+        ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
+    store
+        .load_sync_history(limit.unwrap_or(25))
+        .map_err(|e| e.to_string())
+}
+
+/// Returns a live macOS permission & environment health report (`passync doctor` for UI).
+#[tauri::command]
+fn get_doctor_report(state: State<'_, AppSessionState>) -> Result<DoctorReportDto, String> {
+    let accessibility_granted = apple_bridge::is_accessibility_trusted(false);
+    let mut full_disk_access_granted = false;
+    if let Some(first_prof) = ChromeProvider::discover_profiles().into_iter().next() {
+        if let Some(db) = first_prof
+            .login_data_path
+            .or(first_prof.account_login_data_path)
+        {
+            full_disk_access_granted = std::fs::File::open(&db).is_ok();
+        }
+    }
+    let db_path = default_state_db_path();
+    let (state_db_ready, baseline_count) = match ZeroKnowledgeStateStore::open(&db_path) {
+        Ok(s) => (true, s.baseline_count().unwrap_or(0)),
+        Err(_) => (false, 0),
+    };
+    let ramdisk_mounted = state.ramdisk.lock().unwrap().is_some()
+        || std::path::Path::new("/Volumes/PassyncRAM").exists();
+    let installed_browsers = ChromeProvider::discover_installed_browsers()
+        .into_iter()
+        .map(|b| b.display_name().to_string())
+        .collect();
+    let firefox_profiles_count = FirefoxProvider::discover_profile_dirs().len();
+
+    Ok(DoctorReportDto {
+        accessibility_granted,
+        full_disk_access_granted,
+        state_db_ready,
+        ramdisk_mounted,
+        installed_browsers,
+        firefox_profiles_count,
+        baseline_count,
+    })
 }
 
 #[tauri::command]
@@ -1842,6 +2032,99 @@ fn main() {
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
+                    } else if id == "quick_sync_now" {
+                        let handle_clone = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let st = handle_clone.state::<AppSessionState>();
+                            let active_browser = st.active_browser.lock().unwrap().clone();
+                            let active_profile = st.active_profile.lock().unwrap().clone();
+                            let browser_enum = ChromiumBrowser::from_id(&active_browser);
+
+                            let pending_ids: Vec<String> = match ZeroKnowledgeStateStore::open(
+                                &default_state_db_path(),
+                            ) {
+                                Ok(store) => {
+                                    let baseline = store.load_all_records().unwrap_or_default();
+                                    let profiles =
+                                        ChromeProvider::discover_profiles_for_browser(browser_enum);
+                                    if let Some(target_prof) = profiles
+                                        .into_iter()
+                                        .find(|p| p.profile_name == active_profile)
+                                    {
+                                        if let Ok(key) =
+                                            ChromeProvider::get_macos_browser_key(browser_enum)
+                                        {
+                                            if let Ok(entries) =
+                                                ChromeProvider::read_profile_entries(
+                                                    &target_prof,
+                                                    &key,
+                                                )
+                                            {
+                                                let ids: Vec<String> = entries
+                                                    .iter()
+                                                    .filter(|e| {
+                                                        let kh = store.hash_entry_key(&e.key);
+                                                        baseline
+                                                            .get(&kh)
+                                                            .map(|r| !store.matches_baseline(e, r))
+                                                            .unwrap_or(true)
+                                                    })
+                                                    .map(|e| {
+                                                        format!(
+                                                            "qp:{}:{}",
+                                                            e.key.display_domain(),
+                                                            e.key.username
+                                                        )
+                                                    })
+                                                    .collect();
+                                                *st.last_chrome_entries.lock().unwrap() = entries;
+                                                ids
+                                            } else {
+                                                Vec::new()
+                                            }
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                Err(_) => Vec::new(),
+                            };
+
+                            if pending_ids.is_empty() {
+                                send_native_notification(
+                                    &handle_clone,
+                                    "passync — Already In Sync",
+                                    "No pending browser passwords to sync to iCloud Passwords.",
+                                );
+                                return;
+                            }
+
+                            match quick_push_to_icloud(
+                                handle_clone.clone(),
+                                st,
+                                pending_ids,
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    send_native_notification(
+                                        &handle_clone,
+                                        "passync — iCloud Sync Complete",
+                                        &res.message,
+                                    );
+                                    let _ = handle_clone.emit("trigger-analyze-diff", true);
+                                }
+                                Err(err) => {
+                                    send_native_notification(
+                                        &handle_clone,
+                                        "passync — Sync Attention Needed",
+                                        &err,
+                                    );
+                                }
+                            }
+                        });
                     } else if id == "analyze_now" {
                         if let Some(w) = app_handle.get_webview_window("main") {
                             let _ = w.show();
@@ -1927,6 +2210,10 @@ fn main() {
             stage_sync_plan,
             commit_staged_baseline,
             run_password_hygiene_audit,
+            convert_vault_files,
+            generate_sample_provider_vault,
+            get_sync_history,
+            get_doctor_report,
             open_external_deep_link,
             install_latest_github_release
         ])

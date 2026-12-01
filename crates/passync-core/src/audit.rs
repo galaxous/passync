@@ -1,7 +1,9 @@
 use crate::model::CredentialEntry;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha1::{Digest, Sha1};
+use std::collections::{BTreeMap, HashMap};
+use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditAccountRef {
@@ -28,6 +30,14 @@ pub struct WeakPasswordFinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BreachFinding {
+    pub domain: String,
+    pub username: String,
+    pub title: String,
+    pub breach_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HygieneAuditReport {
     pub total_entries: usize,
     pub overall_score: u8, // 0..=100
@@ -36,8 +46,11 @@ pub struct HygieneAuditReport {
     pub weak_password_count: usize,
     pub strong_password_count: usize,
     pub totp_enabled_count: usize,
+    pub breached_count: usize,
+    pub breach_check_performed: bool,
     pub reused_groups: Vec<ReusedPasswordGroup>,
     pub weak_findings: Vec<WeakPasswordFinding>,
+    pub breach_findings: Vec<BreachFinding>,
 }
 
 /// Strictly in-memory Password Hygiene Auditor.
@@ -118,9 +131,93 @@ impl PasswordHygieneAuditor {
             weak_password_count: weak_findings.len(),
             strong_password_count: strong_count,
             totp_enabled_count: totp_count,
+            breached_count: 0,
+            breach_check_performed: false,
             reused_groups,
             weak_findings,
+            breach_findings: Vec::new(),
         }
+    }
+
+    /// Runs the in-memory hygiene audit PLUS a Zero-Knowledge **Have I Been Pwned (HIBP)**
+    /// k-Anonymity breach check: only the first 5 uppercase hex chars of each password's SHA-1
+    /// hash are sent to `api.pwnedpasswords.com/range/<prefix>` (`Add-Padding: true`).
+    /// Neither plaintext passwords nor full hashes ever leave the device.
+    pub fn audit_with_breach_check(entries: &[CredentialEntry]) -> HygieneAuditReport {
+        let mut report = Self::audit(entries);
+        let mut prefix_cache: HashMap<String, HashMap<String, u64>> = HashMap::new();
+        let mut breach_findings = Vec::new();
+
+        for entry in entries {
+            let pw = entry.password();
+            if pw.is_empty() {
+                continue;
+            }
+            let sha1_hex = Self::sha1_upper_hex(pw.as_bytes());
+            let prefix = &sha1_hex[..5];
+            let suffix = &sha1_hex[5..];
+
+            let range_map = prefix_cache
+                .entry(prefix.to_string())
+                .or_insert_with(|| Self::fetch_hibp_range(prefix));
+
+            if let Some(&count) = range_map.get(suffix) {
+                if count > 0 {
+                    breach_findings.push(BreachFinding {
+                        domain: entry.key.display_domain(),
+                        username: entry.username.clone(),
+                        title: entry.title.clone(),
+                        breach_count: count,
+                    });
+                }
+            }
+        }
+
+        breach_findings.sort_by(|a, b| b.breach_count.cmp(&a.breach_count));
+        report.breached_count = breach_findings.len();
+        report.breach_check_performed = true;
+        report.breach_findings = breach_findings;
+
+        if report.total_entries > 0 && report.breached_count > 0 {
+            let breach_penalty =
+                ((report.breached_count as f64 / report.total_entries as f64) * 40.0).round()
+                    as i32;
+            report.overall_score = (report.overall_score as i32 - breach_penalty).clamp(0, 100) as u8;
+        }
+        report
+    }
+
+    pub fn sha1_upper_hex(bytes: &[u8]) -> String {
+        let digest = Sha1::digest(bytes);
+        hex::encode_upper(digest)
+    }
+
+    pub fn parse_hibp_range_response(body: &str) -> HashMap<String, u64> {
+        let mut map = HashMap::new();
+        for line in body.lines() {
+            if let Some((suffix, count_str)) = line.trim().split_once(':') {
+                if let Ok(count) = count_str.trim().parse::<u64>() {
+                    if count > 0 {
+                        map.insert(suffix.trim().to_ascii_uppercase(), count);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn fetch_hibp_range(prefix: &str) -> HashMap<String, u64> {
+        let url = format!("https://api.pwnedpasswords.com/range/{}", prefix);
+        let Ok(out) = Command::new("curl")
+            .args(["-fsSL", "--max-time", "6", "-H", "Add-Padding: true", &url])
+            .output()
+        else {
+            return HashMap::new();
+        };
+        if !out.status.success() {
+            return HashMap::new();
+        }
+        Self::parse_hibp_range_response(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn evaluate_strength(pw: &str) -> (u8, Option<String>) {

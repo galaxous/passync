@@ -186,6 +186,13 @@ interface WeakPasswordFinding {
   reason: string;
 }
 
+interface BreachFinding {
+  domain: string;
+  username: string;
+  title: string;
+  breach_count: number;
+}
+
 interface HygieneAuditReport {
   total_entries: number;
   overall_score: number;
@@ -194,11 +201,41 @@ interface HygieneAuditReport {
   weak_password_count: number;
   strong_password_count: number;
   totp_enabled_count: number;
+  breached_count: number;
+  breach_check_performed: boolean;
   reused_groups: ReusedPasswordGroup[];
   weak_findings: WeakPasswordFinding[];
+  breach_findings: BreachFinding[];
 }
 
-type AppMode = "quick_push" | "two_way" | "audit";
+interface DoctorReportDto {
+  accessibility_granted: boolean;
+  full_disk_access_granted: boolean;
+  state_db_ready: boolean;
+  ramdisk_mounted: boolean;
+  installed_browsers: string[];
+  firefox_profiles_count: number;
+  baseline_count: number;
+}
+
+interface SyncHistoryRecord {
+  id: number;
+  timestamp: number;
+  direction: string;
+  browser: string;
+  profile: string;
+  added_count: number;
+  updated_count: number;
+  deleted_count: number;
+}
+
+interface ConvertVaultResultDto {
+  converted_count: number;
+  output_path: string;
+  message: string;
+}
+
+type AppMode = "quick_push" | "two_way" | "audit" | "migrate";
 type QuickFilter = "pending" | "updated" | "new" | "synced" | "all";
 type TwoWayFilterTab = "changes" | "additions" | "updates" | "deletions" | "conflicts" | "in_sync";
 
@@ -236,13 +273,85 @@ export default function App() {
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [appleProgress, setAppleProgress] = useState<AppleImportProgressEvent | null>(null);
   const [auditReport, setAuditReport] = useState<HygieneAuditReport | null>(null);
+  const [doctorReport, setDoctorReport] = useState<DoctorReportDto | null>(null);
+  const [syncHistory, setSyncHistory] = useState<SyncHistoryRecord[]>([]);
+  const [fromProvider, setFromProvider] = useState<string>("bitwarden");
+  const [toProvider, setToProvider] = useState<string>("apple");
+  const [convertInputPath, setConvertInputPath] = useState<string>(
+    "/Volumes/PassyncRAM/sample_bitwarden.csv"
+  );
+  const [convertOutputPath, setConvertOutputPath] = useState<string>(
+    "/Volumes/PassyncRAM/converted_apple.csv"
+  );
 
-  const runHygieneAudit = async () => {
+  const runHygieneAudit = async (breachCheck = false) => {
+    setLoading(true);
     try {
-      const report = await invoke<HygieneAuditReport>("run_password_hygiene_audit");
+      const report = await invoke<HygieneAuditReport>("run_password_hygiene_audit", {
+        breachCheck,
+      });
       setAuditReport(report);
+      if (breachCheck) {
+        setBanner({
+          type: report.breached_count > 0 ? "error" : "success",
+          text:
+            report.breached_count > 0
+              ? `HIBP k-Anonymity check found ${report.breached_count} breached password(s)!`
+              : "HIBP k-Anonymity check complete — 0 breached passwords found!",
+        });
+      }
     } catch (e: any) {
       setBanner({ type: "error", text: String(e) });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadToolsTabData = async () => {
+    try {
+      const [doc, hist] = await Promise.all([
+        invoke<DoctorReportDto>("get_doctor_report"),
+        invoke<SyncHistoryRecord[]>("get_sync_history", { limit: 25 }),
+      ]);
+      setDoctorReport(doc);
+      setSyncHistory(hist);
+    } catch (e: any) {
+      setBanner({ type: "error", text: String(e) });
+    }
+  };
+
+  const handleGenerateSampleVault = async () => {
+    setLoading(true);
+    try {
+      const res = await invoke<ConvertVaultResultDto>("generate_sample_provider_vault", {
+        providerId: fromProvider,
+      });
+      setConvertInputPath(res.output_path);
+      setConvertOutputPath(`/Volumes/PassyncRAM/converted_${toProvider}.csv`);
+      setBanner({ type: "success", text: res.message });
+      await refreshStatus(selectedProfile, selectedBrowser);
+      await loadToolsTabData();
+    } catch (e: any) {
+      setBanner({ type: "error", text: String(e) });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConvertVault = async () => {
+    setLoading(true);
+    try {
+      const res = await invoke<ConvertVaultResultDto>("convert_vault_files", {
+        fromProvider,
+        toProvider,
+        inputPath: convertInputPath,
+        outputPath: convertOutputPath,
+      });
+      setBanner({ type: "success", text: res.message });
+    } catch (e: any) {
+      setBanner({ type: "error", text: String(e) });
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -786,7 +895,7 @@ export default function App() {
             onClick={() => {
               setMode("audit");
               setBanner(null);
-              runHygieneAudit();
+              runHygieneAudit(false);
             }}
             className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition ${
               mode === "audit"
@@ -796,6 +905,21 @@ export default function App() {
           >
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>Hygiene Audit</span>
+          </button>
+          <button
+            onClick={() => {
+              setMode("migrate");
+              setBanner(null);
+              loadToolsTabData();
+            }}
+            className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition ${
+              mode === "migrate"
+                ? "bg-indigo-600 text-white shadow-sm"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <Database className="w-3.5 h-3.5" />
+            <span>Migrate &amp; Doctor</span>
           </button>
         </div>
 
@@ -1649,14 +1773,25 @@ export default function App() {
                 (never logs or persists plaintext).
               </p>
             </div>
-            <button
-              onClick={runHygieneAudit}
-              disabled={loading}
-              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Re-run Audit</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => runHygieneAudit(true)}
+                disabled={loading}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center gap-1.5"
+                title="Sends ONLY the first 5 SHA-1 hash chars to Have I Been Pwned (k-Anonymity)"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Check Breaches (HIBP k-Anonymity)</span>
+              </button>
+              <button
+                onClick={() => runHygieneAudit(false)}
+                disabled={loading}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+                <span>Re-run Local Audit</span>
+              </button>
+            </div>
           </div>
 
           {auditReport && (
@@ -1701,6 +1836,40 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              {auditReport.breach_findings.length > 0 && (
+                <div className="rounded-xl border border-rose-500/50 bg-rose-950/30 overflow-hidden text-xs">
+                  <div className="px-4 py-2.5 border-b border-rose-500/30 font-semibold text-rose-300 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>
+                      Breached Passwords — Have I Been Pwned ({auditReport.breached_count})
+                    </span>
+                  </div>
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-rose-500/20 text-[10px] uppercase text-rose-200/70">
+                        <th className="py-2 px-4">Domain &amp; Username</th>
+                        <th className="py-2 px-4 text-right">Known Breach Exposures</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-rose-500/20">
+                      {auditReport.breach_findings.map((b, idx) => (
+                        <tr key={idx}>
+                          <td className="py-2 px-4">
+                            <span className="font-medium text-white">{b.domain}</span>{" "}
+                            <span className="text-rose-200/80 font-mono text-[11px]">
+                              ({b.username})
+                            </span>
+                          </td>
+                          <td className="py-2 px-4 text-right font-semibold text-rose-300">
+                            {b.breach_count.toLocaleString()}×
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
               {auditReport.reused_groups.length > 0 && (
                 <div className="rounded-xl border border-amber-500/30 bg-slate-900/60 p-4 space-y-2 text-xs">
@@ -1774,6 +1943,203 @@ export default function App() {
               )}
             </>
           )}
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODE 4: 7-PROVIDER MIGRATOR, SYSTEM DOCTOR & ZERO-KNOWLEDGE HISTORY
+         ===================================================================== */}
+      {mode === "migrate" && (
+        <div className="flex-1 flex flex-col overflow-auto px-6 py-4 space-y-4 text-xs">
+          {/* 1. Universal 7-Provider Vault Converter */}
+          <div className="rounded-xl border border-indigo-500/30 bg-slate-900/70 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  7-Provider Universal Vault Converter (RAM Disk)
+                </h2>
+                <p className="text-slate-400 text-[11px]">
+                  Convert between Apple Passwords, Chrome/Chromium, Bitwarden, Proton Pass,
+                  1Password, KeePassXC, and Firefox with lossless 2FA/TOTP preservation.
+                </p>
+              </div>
+              <button
+                onClick={handleGenerateSampleVault}
+                disabled={loading}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 font-medium"
+              >
+                Generate Sample Vault (Test)
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-slate-400">Source Provider</span>
+                <select
+                  value={fromProvider}
+                  onChange={(e) => {
+                    setFromProvider(e.target.value);
+                    setConvertInputPath(`/Volumes/PassyncRAM/sample_${e.target.value}.csv`);
+                  }}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                >
+                  <option value="bitwarden">Bitwarden / Vaultwarden (JSON or CSV)</option>
+                  <option value="proton">Proton Pass (CSV)</option>
+                  <option value="1password">1Password (CSV)</option>
+                  <option value="keepassxc">KeePassXC (CSV)</option>
+                  <option value="firefox">Mozilla Firefox (CSV)</option>
+                  <option value="apple">Apple Passwords (CSV)</option>
+                  <option value="chrome">Chrome / Chromium (CSV)</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Target Provider</span>
+                <select
+                  value={toProvider}
+                  onChange={(e) => {
+                    setToProvider(e.target.value);
+                    setConvertOutputPath(`/Volumes/PassyncRAM/converted_${e.target.value}.csv`);
+                  }}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                >
+                  <option value="apple">Apple Passwords (iCloud CSV)</option>
+                  <option value="chrome">Chrome / Chromium (CSV)</option>
+                  <option value="bitwarden">Bitwarden / Vaultwarden (CSV)</option>
+                  <option value="proton">Proton Pass (CSV)</option>
+                  <option value="1password">1Password (CSV)</option>
+                  <option value="keepassxc">KeePassXC (CSV)</option>
+                  <option value="firefox">Mozilla Firefox (CSV)</option>
+                </select>
+              </label>
+              <input
+                type="text"
+                value={convertInputPath}
+                onChange={(e) => setConvertInputPath(e.target.value)}
+                placeholder="/Volumes/PassyncRAM/input.csv"
+                className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white font-mono"
+              />
+              <input
+                type="text"
+                value={convertOutputPath}
+                onChange={(e) => setConvertOutputPath(e.target.value)}
+                placeholder="/Volumes/PassyncRAM/output.csv"
+                className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white font-mono"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                onClick={() => openDeepLink("ramdisk")}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+              >
+                Open RAM Disk
+              </button>
+              <button
+                onClick={handleConvertVault}
+                disabled={loading}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold"
+              >
+                Convert Vault Now
+              </button>
+            </div>
+          </div>
+
+          {/* 2. System Health (passync doctor) */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">
+                System &amp; Permission Health (Doctor)
+              </h3>
+              <button
+                onClick={loadToolsTabData}
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+              >
+                Refresh
+              </button>
+            </div>
+            {doctorReport && (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+                  <span>Accessibility (1-Click Touch ID Bridge)</span>
+                  {doctorReport.accessibility_granted ? (
+                    <span className="text-emerald-400 font-semibold">✓ Granted</span>
+                  ) : (
+                    <button
+                      onClick={handleRequestAccessibility}
+                      className="px-2 py-0.5 rounded bg-amber-600 text-white"
+                    >
+                      Grant
+                    </button>
+                  )}
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+                  <span>Full Disk Access (0-Click Browser SQLite)</span>
+                  {doctorReport.full_disk_access_granted ? (
+                    <span className="text-emerald-400 font-semibold">✓ Granted</span>
+                  ) : (
+                    <button
+                      onClick={() => openDeepLink("fda")}
+                      className="px-2 py-0.5 rounded bg-amber-600 text-white"
+                    >
+                      Open Settings
+                    </button>
+                  )}
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+                  <span>Zero-Knowledge Baseline DB</span>
+                  <span className="text-emerald-400 font-semibold">
+                    {doctorReport.state_db_ready
+                      ? `✓ Ready (${doctorReport.baseline_count} hashes)`
+                      : "Initializing"}
+                  </span>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+                  <span>Discovered Browsers</span>
+                  <span className="text-sky-300 font-medium">
+                    {doctorReport.installed_browsers.join(", ")}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 3. Zero-Knowledge Sync History Timeline */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-slate-800 font-semibold text-white">
+              Zero-Knowledge Sync History ({syncHistory.length} recent events)
+            </div>
+            {syncHistory.length === 0 ? (
+              <div className="p-6 text-center text-slate-500">
+                No sync events recorded yet. Run a Quick Push or 2-Way Sync to log zero-knowledge
+                history.
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                    <th className="py-2 px-4">Time</th>
+                    <th className="py-2 px-4">Direction</th>
+                    <th className="py-2 px-4">Browser / Profile</th>
+                    <th className="py-2 px-4 text-right">Counts</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {syncHistory.map((h) => (
+                    <tr key={h.id}>
+                      <td className="py-2 px-4 text-slate-300 font-mono text-[11px]">
+                        {new Date(h.timestamp * 1000).toLocaleString()}
+                      </td>
+                      <td className="py-2 px-4 text-emerald-300 font-medium">{h.direction}</td>
+                      <td className="py-2 px-4 text-slate-300">
+                        {h.browser} / {h.profile}
+                      </td>
+                      <td className="py-2 px-4 text-right font-mono text-[11px] text-slate-200">
+                        +{h.added_count} ~{h.updated_count} -{h.deleted_count}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
     </div>

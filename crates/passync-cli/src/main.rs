@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use passync_core::{
-    ApplePasswordsProvider, BitwardenProvider, ChromeProvider, ChromiumBrowser, EphemeralRamDisk,
-    FirefoxProvider, KeePassXCProvider, MergeAction, OnePasswordProvider, PasswordHygieneAuditor,
-    PasswordProvider, ProtonPassProvider, ProviderSource, RamDiskWatcher, ThreeWayMerger,
-    ZeroKnowledgeStateStore,
+    convert_vault_file, ApplePasswordsProvider, BitwardenProvider, ChromeProvider, ChromiumBrowser,
+    EphemeralRamDisk, FirefoxProvider, KeePassXCProvider, MergeAction, OnePasswordProvider,
+    PasswordHygieneAuditor, PasswordProvider, ProtonPassProvider, ProviderSource, RamDiskWatcher,
+    ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -89,10 +89,36 @@ enum Commands {
         /// Optional path to a CSV export (Apple or Chrome) instead of direct SQLite
         #[arg(long)]
         csv: Option<PathBuf>,
+        /// Check passwords against Have I Been Pwned via zero-knowledge k-Anonymity (only first 5 SHA-1 chars leave device)
+        #[arg(long)]
+        breach_check: bool,
         /// Output audit report as JSON
         #[arg(long)]
         json: bool,
     },
+    /// Convert a password export between any of the 7 supported providers (lossless TOTP preservation)
+    Convert {
+        /// Source provider (apple, chrome, bitwarden, proton, 1password, keepassxc, firefox)
+        #[arg(long)]
+        from: String,
+        /// Target provider (apple, chrome, bitwarden, proton, 1password, keepassxc, firefox)
+        #[arg(long)]
+        to: String,
+        /// Input file path (preferably on /Volumes/PassyncRAM)
+        #[arg(long, short = 'i')]
+        input: PathBuf,
+        /// Output file path (preferably on /Volumes/PassyncRAM)
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+    },
+    /// Show zero-knowledge sync history timeline (counts & timestamps only, zero plaintext)
+    History {
+        /// Maximum number of recent sync events to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Run environment & macOS permission diagnostics (FDA, Accessibility, Browsers, Baseline DB)
+    Doctor,
 }
 
 fn default_state_db_path() -> PathBuf {
@@ -141,6 +167,7 @@ fn main() -> Result<()> {
             browser,
             profile,
             csv,
+            breach_check,
             json,
         } => {
             let entries = if let Some(csv_path) = csv {
@@ -160,7 +187,11 @@ fn main() -> Result<()> {
                 ChromeProvider::read_profile_entries(&target, &key)?
             };
 
-            let report = PasswordHygieneAuditor::audit(&entries);
+            let report = if breach_check {
+                PasswordHygieneAuditor::audit_with_breach_check(&entries)
+            } else {
+                PasswordHygieneAuditor::audit(&entries)
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
@@ -176,7 +207,22 @@ fn main() -> Result<()> {
             println!("Weak Passwords    : {}", report.weak_password_count);
             println!("Strong Passwords  : {}", report.strong_password_count);
             println!("2FA / TOTP Saved  : {}", report.totp_enabled_count);
+            if report.breach_check_performed {
+                println!(
+                    "HIBP Breached     : {} (checked via k-Anonymity)",
+                    report.breached_count
+                );
+            }
 
+            if !report.breach_findings.is_empty() {
+                println!("\nBreached Passwords (Have I Been Pwned):");
+                for b in &report.breach_findings {
+                    println!(
+                        "  ! {} ({}) — seen {} time(s) in known breaches",
+                        b.domain, b.username, b.breach_count
+                    );
+                }
+            }
             if !report.reused_groups.is_empty() {
                 println!("\nReused Password Groups:");
                 for (i, grp) in report.reused_groups.iter().enumerate() {
@@ -197,6 +243,86 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            return Ok(());
+        }
+        Commands::Convert {
+            from,
+            to,
+            input,
+            output,
+        } => {
+            let count = convert_vault_file(&from, &to, &input, &output)?;
+            println!(
+                "✓ Converted {} credential(s) from '{}' -> '{}' ({:?} -> {:?})",
+                count, from, to, input, output
+            );
+            return Ok(());
+        }
+        Commands::History { limit } => {
+            let store = ZeroKnowledgeStateStore::open(&state_path)?;
+            let history = store.load_sync_history(limit)?;
+            println!("=== passync Zero-Knowledge Sync History ===");
+            if history.is_empty() {
+                println!("No sync events recorded yet.");
+            } else {
+                for ev in history {
+                    let ts = chrono::DateTime::from_timestamp(ev.timestamp, 0)
+                        .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .unwrap_or_else(|| ev.timestamp.to_string());
+                    println!(
+                        "  [{}] {:<16} | {}:{} | +{} added, ~{} updated, -{} deleted",
+                        ts, ev.direction, ev.browser, ev.profile, ev.added_count, ev.updated_count, ev.deleted_count
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Commands::Doctor => {
+            println!("=== passync Doctor ===");
+            let browsers = ChromeProvider::discover_installed_browsers();
+            println!(
+                "[OK] Chromium Browsers : {}",
+                browsers
+                    .iter()
+                    .map(|b| b.display_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+
+            // Check Full Disk Access by attempting to open the first discovered Chrome Login Data file
+            let mut fda_ok = false;
+            if let Some(first_prof) = ChromeProvider::discover_profiles().into_iter().next() {
+                if let Some(db) = first_prof.login_data_path.or(first_prof.account_login_data_path) {
+                    fda_ok = std::fs::File::open(&db).is_ok();
+                }
+            }
+            println!(
+                "[{}] Terminal Full Disk Access : {}",
+                if fda_ok { "OK" } else { "WARN" },
+                if fda_ok {
+                    "Granted (0-click SQLite reading enabled)"
+                } else {
+                    "Not granted to this Terminal app (enable in System Settings -> Privacy & Security -> Full Disk Access, or use --csv)"
+                }
+            );
+
+            let db_exists = state_path.exists();
+            println!(
+                "[{}] Zero-Knowledge State DB   : {:?} ({})",
+                if db_exists { "OK" } else { "INFO" },
+                state_path,
+                if db_exists { "present" } else { "will be created on first sync" }
+            );
+            let ff_count = FirefoxProvider::discover_profile_dirs().len();
+            println!("[INFO] Firefox Profiles        : {}", ff_count);
+            println!(
+                "[INFO] RAM Disk Currently Up   : {}",
+                if std::path::Path::new("/Volumes/PassyncRAM").exists() {
+                    "Yes (/Volumes/PassyncRAM)"
+                } else {
+                    "No (mounts automatically during sync)"
+                }
+            );
             return Ok(());
         }
         Commands::Status { decrypt_chrome } => {

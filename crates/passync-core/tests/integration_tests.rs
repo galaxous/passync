@@ -616,3 +616,44 @@ fn test_linux_v11_decryption_and_windows_dpapi_local_state_extraction() {
         ChromeProvider::extract_windows_dpapi_key_from_local_state(fake_local_state).unwrap();
     assert_eq!(dpapi_blob, vec![1u8, 2, 3, 4]);
 }
+
+#[test]
+fn test_hibp_range_parser_vault_converter_and_sync_history() {
+    use passync_core::{
+        convert_vault_file, BitwardenProvider, CredentialEntry, PasswordHygieneAuditor,
+        ZeroKnowledgeStateStore,
+    };
+
+    // 1. HIBP k-Anonymity SHA-1 & range response parser
+    let sha1 = PasswordHygieneAuditor::sha1_upper_hex(b"password");
+    assert_eq!(sha1, "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8");
+    let fake_range = "1E4C9B93F3F0682250B6CF8331B7EE68FD8:3861493\r\n00000000000000000000000000000000000:0\r\n";
+    let parsed = PasswordHygieneAuditor::parse_hibp_range_response(fake_range);
+    assert_eq!(parsed.get(&sha1[5..]), Some(&3861493));
+
+    // 2. Universal 7-provider vault converter (Bitwarden -> Apple Passwords)
+    let tmp = tempfile::tempdir().unwrap();
+    let in_path = tmp.path().join("bw.csv");
+    let out_path = tmp.path().join("apple.csv");
+    let entries = vec![CredentialEntry::new(
+        "ConvertTest",
+        "https://convert.example.com",
+        "user@convert.io",
+        "Conv$ecret2026!",
+        "Lossless TOTP test",
+        Some("otpauth://totp/Conv:u?secret=CONVSECRET".to_string()),
+    )];
+    BitwardenProvider::write_csv_file(&in_path, &entries).unwrap();
+    let count = convert_vault_file("bitwarden", "apple", &in_path, &out_path).unwrap();
+    assert_eq!(count, 1);
+
+    // 3. Zero-Knowledge Sync History persistence
+    let store = ZeroKnowledgeStateStore::open_in_memory([7u8; 32]).unwrap();
+    store
+        .record_sync_event("chrome->icloud", "chrome", "Default", 3, 1, 0)
+        .unwrap();
+    let hist = store.load_sync_history(10).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].added_count, 3);
+    assert_eq!(hist[0].updated_count, 1);
+}

@@ -15,8 +15,8 @@ pub mod watcher;
 
 pub use apple::ApplePasswordsProvider;
 pub use audit::{
-    AuditAccountRef, HygieneAuditReport, PasswordHygieneAuditor, ReusedPasswordGroup,
-    WeakPasswordFinding,
+    AuditAccountRef, BreachFinding, HygieneAuditReport, PasswordHygieneAuditor,
+    ReusedPasswordGroup, WeakPasswordFinding,
 };
 pub use bitwarden::BitwardenProvider;
 pub use chrome::{ChromeProfileInfo, ChromeProvider, ChromiumBrowser};
@@ -29,7 +29,7 @@ pub use merge::{
     ResolvedSyncTargets, ThreeWayMerger,
 };
 pub use model::{CredentialEntry, EntryKey, ProviderSource};
-pub use provider::{PasswordProvider, ProviderCapabilities};
+pub use provider::{convert_vault_file, resolve_provider, PasswordProvider, ProviderCapabilities};
 pub use ramdisk::EphemeralRamDisk;
-pub use state::ZeroKnowledgeStateStore;
+pub use state::{SyncHistoryRecord, ZeroKnowledgeStateStore};
 pub use watcher::{ChromeWatcher, RamDiskCsvStatus, RamDiskWatcher};
