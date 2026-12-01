@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/passync-logo-master.png" width="112" height="112" alt="passync Dual-Vault Bridge Logo" />
+</p>
+
 # passync
 
 **Zero-Disk-Plaintext, 3-Way Password Manager Synchronizer for macOS (`iCloud Passwords` ↔ `Google Password Manager`).**

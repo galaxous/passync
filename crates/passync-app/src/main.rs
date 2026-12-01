@@ -517,45 +517,29 @@ fn build_tailscale_style_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri:
 
 fn build_tray_template_image() -> Image<'static> {
     let size: u32 = 44;
-    let cx = size as f64 / 2.0;
-    let cy = size as f64 / 2.0;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f64 + 0.5 - cx;
-            let py = y as f64 + 0.5 - cy;
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
             let mut alpha: f64 = 0.0;
 
-            if (-16.5..=16.5).contains(&py) {
-                let t = ((py + 15.0) / 30.0).max(0.0);
-                let half_w = 13.5 * (1.0 - 0.55 * t.powf(1.7));
-                let mut dist_border = if py < -11.0 {
-                    let dy_top = py + 11.0;
-                    ((px * 0.85).hypot(dy_top) - 11.5).abs()
-                } else {
-                    (px.abs() - half_w).abs()
-                };
-                if py > 11.0 && px.abs() <= half_w + 1.5 {
-                    let dist_tip = ((15.8 - py) - px.abs() * 0.9).abs();
-                    dist_border = dist_border.min(dist_tip);
-                }
-                if px.abs() <= half_w + 2.0 {
-                    let ring_a = (2.1 - dist_border).clamp(0.0, 1.0);
-                    alpha = alpha.max(ring_a);
-                }
+            // Dual-Vault Bridge: two interlocking rings centered at (15.5, 22) and (28.5, 22)
+            let d_left = ((px - 15.5).hypot(py - 22.0) - 9.5).abs();
+            let d_right = ((px - 28.5).hypot(py - 22.0) - 9.5).abs();
+            let ring_dist = d_left.min(d_right);
+            if ring_dist < 2.2 {
+                alpha = alpha.max((2.2 - ring_dist).clamp(0.0, 1.0));
             }
 
-            let d_ring = (px.hypot(py + 3.5) - 4.0).abs();
-            if d_ring < 1.8 {
-                alpha = alpha.max((1.8 - d_ring).clamp(0.0, 1.0));
+            // Central keyhole head at (22, 20.2) + stem
+            let d_head = (px - 22.0).hypot(py - 20.2);
+            if d_head < 2.6 {
+                alpha = alpha.max((2.6 - d_head).clamp(0.0, 1.0));
             }
-            if (0.5..=8.5).contains(&py) && px.abs() <= 1.8 {
-                alpha = alpha.max((1.8 - px.abs()).clamp(0.0, 1.0));
-            }
-            if ((3.2..=5.0).contains(&py) || (6.5..=8.3).contains(&py)) && (0.0..=5.2).contains(&px)
-            {
-                alpha = alpha.max(1.0);
+            if (21.5..=27.2).contains(&py) && (px - 22.0).abs() < 1.5 {
+                alpha = alpha.max((1.5 - (px - 22.0).abs()).clamp(0.0, 1.0));
             }
 
             let a_byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;

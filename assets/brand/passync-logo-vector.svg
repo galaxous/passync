@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- macOS Squircle Clip Path -->
+    <clipPath id="macos-squircle">
+      <rect x="44" y="44" width="936" height="936" rx="212" ry="212"/>
+    </clipPath>
+
+    <!-- Background Gradient: Sapphire Blue to Emerald Teal -->
+    <linearGradient id="bg-gradient" x1="120" y1="80" x2="900" y2="940" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="48%" stop-color="#0E7490"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- Subtle Top-Left Glass Highlight -->
+    <radialGradient id="top-glow" cx="28%" cy="22%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Satin Chrome Ring Gradient -->
+    <linearGradient id="ring-metal" x1="180" y1="260" x2="844" y2="764" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="35%" stop-color="#E2E8F0"/>
+      <stop offset="70%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+
+    <!-- Center Keyhole Glow -->
+    <radialGradient id="center-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#A7F3D0" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft Drop Shadow for Rings -->
+    <filter id="ring-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#020617" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Layer 1: Squircle Background -->
+  <g id="background" clip-path="url(#macos-squircle)">
+    <rect x="44" y="44" width="936" height="936" rx="212" ry="212" fill="url(#bg-gradient)"/>
+    <rect x="44" y="44" width="936" height="936" rx="212" ry="212" fill="url(#top-glow)"/>
+    <rect x="52" y="52" width="920" height="920" rx="204" ry="204" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="8"/>
+  </g>
+
+  <!-- Layer 2: Interlocking Dual-Vault Chrome Rings -->
+  <g id="dual-vault-rings" filter="url(#ring-shadow)">
+    <!-- Left Vault Ring (iCloud) -->
+    <circle cx="388" cy="512" r="196" stroke="url(#ring-metal)" stroke-width="64"/>
+    <!-- Right Vault Ring (Chromium / Vault) -->
+    <circle cx="636" cy="512" r="196" stroke="url(#ring-metal)" stroke-width="64"/>
+  </g>
+
+  <!-- Layer 3: Central Bridge Glow & Keyhole -->
+  <g id="center-keyhole">
+    <circle cx="512" cy="512" r="118" fill="url(#center-glow)"/>
+    <!-- Keyhole Head -->
+    <circle cx="512" cy="480" r="40" fill="#FFFFFF"/>
+    <!-- Keyhole Stem -->
+    <path d="M492 504 L532 504 L544 584 C545 592 539 598 531 598 L493 598 C485 598 479 592 480 584 Z" fill="#FFFFFF"/>
+  </g>
+</svg>
