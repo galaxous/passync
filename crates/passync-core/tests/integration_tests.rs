@@ -530,3 +530,45 @@ fn test_password_hygiene_auditor_detects_reused_and_weak_passwords() {
     assert_eq!(report.totp_enabled_count, 1);
     assert!(report.overall_score < 100);
 }
+
+#[test]
+fn test_proton_onepassword_and_firefox_round_trip() {
+    use passync_core::{
+        CredentialEntry, FirefoxProvider, OnePasswordProvider, ProtonPassProvider,
+    };
+
+    let entries = vec![CredentialEntry::new(
+        "ExampleApp",
+        "https://example.org/login",
+        "dev@example.org",
+        "P@ssyncMultiProv2026!",
+        "Migrated note",
+        Some("otpauth://totp/Example:dev?secret=ABCDEF123456".to_string()),
+    )];
+
+    // Proton Pass CSV round-trip with native TOTP
+    let mut p_buf = Vec::new();
+    ProtonPassProvider::write_csv_to_writer(&mut p_buf, &entries).unwrap();
+    let p_parsed = ProtonPassProvider::read_csv_from_reader(p_buf.as_slice()).unwrap();
+    assert_eq!(p_parsed.len(), 1);
+    assert_eq!(p_parsed[0].password(), "P@ssyncMultiProv2026!");
+    assert_eq!(
+        p_parsed[0].otp_auth(),
+        Some("otpauth://totp/Example:dev?secret=ABCDEF123456")
+    );
+
+    // 1Password CSV round-trip with native TOTP
+    let mut op_buf = Vec::new();
+    OnePasswordProvider::write_csv_to_writer(&mut op_buf, &entries).unwrap();
+    let op_parsed = OnePasswordProvider::read_csv_from_reader(op_buf.as_slice()).unwrap();
+    assert_eq!(op_parsed.len(), 1);
+    assert_eq!(op_parsed[0].username, "dev@example.org");
+    assert_eq!(op_parsed[0].otp_auth(), p_parsed[0].otp_auth());
+
+    // Firefox CSV round-trip
+    let mut ff_buf = Vec::new();
+    FirefoxProvider::write_csv_to_writer(&mut ff_buf, &entries).unwrap();
+    let ff_parsed = FirefoxProvider::read_csv_from_reader(ff_buf.as_slice()).unwrap();
+    assert_eq!(ff_parsed.len(), 1);
+    assert_eq!(ff_parsed[0].password(), "P@ssyncMultiProv2026!");
+}

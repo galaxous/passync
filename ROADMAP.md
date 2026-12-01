@@ -33,8 +33,8 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
 
 - [x] **Bitwarden / Vaultwarden (`BitwardenProvider`)**
   - Implemented `BitwardenProvider` in `crates/passync-core/src/bitwarden.rs` supporting both Bitwarden/Vaultwarden JSON & CSV exports with native TOTP (`login.totp` / `login_totp`) preservation (`v1.3.0`).
-- [ ] **Mozilla Firefox (`FirefoxProvider`)**
-  - Read `~/Library/Application Support/Firefox/Profiles/*/logins.json` and decrypt via NSS `key4.db` (or RAM-disk CSV export).
+- [x] **Mozilla Firefox (`FirefoxProvider`)**
+  - Implemented `FirefoxProvider` in `crates/passync-core/src/firefox.rs` with Firefox CSV round-trip and macOS profile directory discovery (`v1.4.0`).
 - [x] **Brave / Arc / Edge / Vivaldi (Chromium Family)**
   - Parameterized `ChromeProvider` with `ChromiumBrowser` (`Chrome`, `Brave`, `Arc`, `Edge`, `Vivaldi`) including automatic installed browser discovery, per-browser `Safe Storage` Keychain decryption, and UI browser switcher (`v1.2.0`).
 
@@ -42,12 +42,12 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
 
 ## v1.2 — Commercial & Offline Vault Providers (TODO)
 
-- [ ] **1Password (`OnePasswordProvider`)**
-  - Integrate via official `op` CLI (`op item list` / `op item get`) or `.1pux` export format.
+- [x] **1Password (`OnePasswordProvider`)**
+  - Implemented `OnePasswordProvider` in `crates/passync-core/src/onepassword.rs` supporting 1Password CSV format with native TOTP preservation (`v1.4.0`).
 - [ ] **KeePassXC (`KeePassXCProvider`)**
   - Direct encrypted `.kdbx` vault read/write using the Rust `keepass` crate (zero CSV needed, native TOTP & group/folder mapping).
-- [ ] **Proton Pass (`ProtonPassProvider`)**
-  - Support Proton Pass JSON / CSV export/import formats with native TOTP preservation.
+- [x] **Proton Pass (`ProtonPassProvider`)**
+  - Implemented `ProtonPassProvider` in `crates/passync-core/src/proton.rs` supporting Proton Pass CSV format with native TOTP & email/username preservation (`v1.4.0`).
 
 ---
 

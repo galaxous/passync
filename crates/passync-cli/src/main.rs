@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use passync_core::{
-    ApplePasswordsProvider, ChromeProvider, EphemeralRamDisk, MergeAction, ProviderSource,
+    ApplePasswordsProvider, BitwardenProvider, ChromeProvider, EphemeralRamDisk, FirefoxProvider,
+    MergeAction, OnePasswordProvider, PasswordProvider, ProtonPassProvider, ProviderSource,
     ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use std::collections::BTreeMap;
@@ -74,6 +75,8 @@ enum Commands {
         #[arg(long)]
         direct_sqlite_delete: bool,
     },
+    /// List all supported password vault providers and discovered local browsers
+    Providers,
 }
 
 fn default_state_db_path() -> PathBuf {
@@ -88,6 +91,35 @@ fn main() -> Result<()> {
     let state_path = default_state_db_path();
 
     match cli.command {
+        Commands::Providers => {
+            let providers: Vec<Box<dyn PasswordProvider>> = vec![
+                Box::new(ApplePasswordsProvider),
+                Box::new(ChromeProvider),
+                Box::new(BitwardenProvider),
+                Box::new(ProtonPassProvider),
+                Box::new(OnePasswordProvider),
+                Box::new(FirefoxProvider),
+            ];
+            println!("=== passync Supported Providers ===");
+            for p in providers {
+                let c = p.capabilities();
+                println!(
+                    "  - {:<16} | {:<34} | TOTP: {:<3} | Direct Read: {}",
+                    p.id(),
+                    p.display_name(),
+                    if c.supports_native_totp { "Yes" } else { "CSV" },
+                    if c.supports_direct_read { "Yes" } else { "CSV" }
+                );
+            }
+            println!("\nDiscovered Chromium Browsers:");
+            for b in ChromeProvider::discover_installed_browsers() {
+                let count = ChromeProvider::discover_profiles_for_browser(b).len();
+                println!("  - {} ({} profile(s))", b.display_name(), count);
+            }
+            let ff = FirefoxProvider::discover_profile_dirs();
+            println!("Discovered Firefox Profiles: {}", ff.len());
+            return Ok(());
+        }
         Commands::Status { decrypt_chrome } => {
             let store = ZeroKnowledgeStateStore::open(&state_path)?;
             let baseline_count = store.baseline_count()?;
