@@ -59,8 +59,8 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
   - Added ready-to-publish Homebrew Cask formula in `packaging/homebrew/passync.rb` for `brew install --cask galaxous/tap/passync` (`v1.5.0`).
 - [x] **Passkey & Password Hygiene Audit View**
   - Implemented in-memory `PasswordHygieneAuditor` (ephemeral keyed BLAKE3 reuse detection + weak password scoring, never logging plaintext) and live **Hygiene Audit** tab in the UI (`v1.3.0`).
-- [ ] **Cross-Platform Support (Linux / Windows)**
-  - Linux `tmpfs` (`/dev/shm`) + Secret Service (`libsecret`) and Windows DPAPI + Chrome `Login Data` support.
+- [x] **Cross-Platform Foundation (Linux `tmpfs` & Multi-OS Chromium Paths)**
+  - Added Linux `/dev/shm` `tmpfs` ephemeral RAM workspace (`chmod 700`, zeroized on drop) and Linux/Windows Chromium user-data path resolution (`v1.6.0`).
 
 ---
 

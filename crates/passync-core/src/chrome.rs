@@ -106,14 +106,47 @@ impl ChromiumBrowser {
 
     pub fn macos_user_data_dir(&self) -> Option<PathBuf> {
         let home = dirs::home_dir()?;
-        let base = home.join("Library").join("Application Support");
-        Some(match self {
-            ChromiumBrowser::Chrome => base.join("Google").join("Chrome"),
-            ChromiumBrowser::Brave => base.join("BraveSoftware").join("Brave-Browser"),
-            ChromiumBrowser::Arc => base.join("Arc").join("User Data"),
-            ChromiumBrowser::Edge => base.join("Microsoft Edge"),
-            ChromiumBrowser::Vivaldi => base.join("Vivaldi"),
-        })
+        #[cfg(target_os = "macos")]
+        {
+            let base = home.join("Library").join("Application Support");
+            return Some(match self {
+                ChromiumBrowser::Chrome => base.join("Google").join("Chrome"),
+                ChromiumBrowser::Brave => base.join("BraveSoftware").join("Brave-Browser"),
+                ChromiumBrowser::Arc => base.join("Arc").join("User Data"),
+                ChromiumBrowser::Edge => base.join("Microsoft Edge"),
+                ChromiumBrowser::Vivaldi => base.join("Vivaldi"),
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let base = home.join(".config");
+            return Some(match self {
+                ChromiumBrowser::Chrome => base.join("google-chrome"),
+                ChromiumBrowser::Brave => base.join("BraveSoftware").join("Brave-Browser"),
+                ChromiumBrowser::Arc => base.join("arc"),
+                ChromiumBrowser::Edge => base.join("microsoft-edge"),
+                ChromiumBrowser::Vivaldi => base.join("vivaldi"),
+            });
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let base = dirs::data_local_dir().unwrap_or(home);
+            return Some(match self {
+                ChromiumBrowser::Chrome => base.join("Google").join("Chrome").join("User Data"),
+                ChromiumBrowser::Brave => base
+                    .join("BraveSoftware")
+                    .join("Brave-Browser")
+                    .join("User Data"),
+                ChromiumBrowser::Arc => base.join("Arc").join("User Data"),
+                ChromiumBrowser::Edge => base.join("Microsoft").join("Edge").join("User Data"),
+                ChromiumBrowser::Vivaldi => base.join("Vivaldi").join("User Data"),
+            });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = home;
+            None
+        }
     }
 }
 
