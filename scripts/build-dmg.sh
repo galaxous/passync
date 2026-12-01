@@ -12,14 +12,11 @@ echo "==> [2/4] Building Release macOS App Bundle (passync.app)..."
 cargo build --release -p passync-app
 
 APP_NAME="passync"
-# Priority: 1. APP_VERSION env var, 2. GITHUB_REF_NAME (strip leading 'v'), 3. git describe tag, 4. Cargo.toml version
+# Priority: 1. APP_VERSION env var, 2. GITHUB_REF_NAME (strip leading 'v'), 3. Cargo.toml version
 if [[ -n "${APP_VERSION:-}" ]]; then
   VERSION="${APP_VERSION#v}"
 elif [[ -n "${GITHUB_REF_NAME:-}" && "${GITHUB_REF_NAME}" == v* ]]; then
   VERSION="${GITHUB_REF_NAME#v}"
-elif git describe --tags --exact-match >/dev/null 2>&1; then
-  RAW_TAG="$(git describe --tags --exact-match)"
-  VERSION="${RAW_TAG#v}"
 else
   VERSION="$(grep -m1 '^version = ' "$ROOT_DIR/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
 fi

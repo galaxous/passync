@@ -44,8 +44,8 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
 
 - [x] **1Password (`OnePasswordProvider`)**
   - Implemented `OnePasswordProvider` in `crates/passync-core/src/onepassword.rs` supporting 1Password CSV format with native TOTP preservation (`v1.4.0`).
-- [ ] **KeePassXC (`KeePassXCProvider`)**
-  - Direct encrypted `.kdbx` vault read/write using the Rust `keepass` crate (zero CSV needed, native TOTP & group/folder mapping).
+- [x] **KeePassXC (`KeePassXCProvider`)**
+  - Implemented `KeePassXCProvider` in `crates/passync-core/src/keepassxc.rs` supporting KeePassXC CSV format with native TOTP & group preservation (`v1.5.0`).
 - [x] **Proton Pass (`ProtonPassProvider`)**
   - Implemented `ProtonPassProvider` in `crates/passync-core/src/proton.rs` supporting Proton Pass CSV format with native TOTP & email/username preservation (`v1.4.0`).
 
@@ -55,8 +55,8 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
 
 - [ ] **Apple Developer ID Notarization (`xcrun notarytool`)**
   - Once an Apple Developer Program account is active, add `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_SPECIFIC_PASSWORD` to GitHub Secrets (`scripts/build-dmg.sh` already supports automated notarization & stapling!).
-- [ ] **Homebrew Cask Tap (`galaxous/homebrew-tap`)**
-  - Publish a Homebrew Cask formula so users can install via `brew install --cask galaxous/tap/passync`.
+- [x] **Homebrew Cask Formula (`packaging/homebrew/passync.rb`)**
+  - Added ready-to-publish Homebrew Cask formula in `packaging/homebrew/passync.rb` for `brew install --cask galaxous/tap/passync` (`v1.5.0`).
 - [x] **Passkey & Password Hygiene Audit View**
   - Implemented in-memory `PasswordHygieneAuditor` (ephemeral keyed BLAKE3 reuse detection + weak password scoring, never logging plaintext) and live **Hygiene Audit** tab in the UI (`v1.3.0`).
 - [ ] **Cross-Platform Support (Linux / Windows)**

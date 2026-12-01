@@ -572,3 +572,28 @@ fn test_proton_onepassword_and_firefox_round_trip() {
     assert_eq!(ff_parsed.len(), 1);
     assert_eq!(ff_parsed[0].password(), "P@ssyncMultiProv2026!");
 }
+
+#[test]
+fn test_keepassxc_csv_round_trip_with_native_totp() {
+    use passync_core::{CredentialEntry, KeePassXCProvider};
+
+    let entries = vec![CredentialEntry::new(
+        "ServerSSH",
+        "https://panel.example.net",
+        "ops-admin",
+        "K33PassXC$ecret2026!",
+        "Prod panel",
+        Some("otpauth://totp/Panel:ops?secret=KPXSECRET999".to_string()),
+    )];
+
+    let mut buf = Vec::new();
+    KeePassXCProvider::write_csv_to_writer(&mut buf, &entries).unwrap();
+    let parsed = KeePassXCProvider::read_csv_from_reader(buf.as_slice()).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].username, "ops-admin");
+    assert_eq!(parsed[0].password(), "K33PassXC$ecret2026!");
+    assert_eq!(
+        parsed[0].otp_auth(),
+        Some("otpauth://totp/Panel:ops?secret=KPXSECRET999")
+    );
+}

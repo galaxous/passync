@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use passync_core::{
     ApplePasswordsProvider, BitwardenProvider, ChromeProvider, EphemeralRamDisk, FirefoxProvider,
-    MergeAction, OnePasswordProvider, PasswordProvider, ProtonPassProvider, ProviderSource,
-    ThreeWayMerger, ZeroKnowledgeStateStore,
+    KeePassXCProvider, MergeAction, OnePasswordProvider, PasswordProvider, ProtonPassProvider,
+    ProviderSource, ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -98,6 +98,7 @@ fn main() -> Result<()> {
                 Box::new(BitwardenProvider),
                 Box::new(ProtonPassProvider),
                 Box::new(OnePasswordProvider),
+                Box::new(KeePassXCProvider),
                 Box::new(FirefoxProvider),
             ];
             println!("=== passync Supported Providers ===");

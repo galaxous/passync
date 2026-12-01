@@ -3,6 +3,7 @@ pub mod audit;
 pub mod bitwarden;
 pub mod chrome;
 pub mod firefox;
+pub mod keepassxc;
 pub mod merge;
 pub mod model;
 pub mod onepassword;
@@ -20,6 +21,7 @@ pub use audit::{
 pub use bitwarden::BitwardenProvider;
 pub use chrome::{ChromeProfileInfo, ChromeProvider, ChromiumBrowser};
 pub use firefox::FirefoxProvider;
+pub use keepassxc::KeePassXCProvider;
 pub use onepassword::OnePasswordProvider;
 pub use proton::ProtonPassProvider;
 pub use merge::{
