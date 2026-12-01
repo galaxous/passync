@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use passync_core::{
-    ApplePasswordsProvider, BitwardenProvider, ChromeProvider, EphemeralRamDisk, FirefoxProvider,
-    KeePassXCProvider, MergeAction, OnePasswordProvider, PasswordProvider, ProtonPassProvider,
-    ProviderSource, ThreeWayMerger, ZeroKnowledgeStateStore,
+    ApplePasswordsProvider, BitwardenProvider, ChromeProvider, ChromiumBrowser, EphemeralRamDisk,
+    FirefoxProvider, KeePassXCProvider, MergeAction, OnePasswordProvider, PasswordHygieneAuditor,
+    PasswordProvider, ProtonPassProvider, ProviderSource, ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -77,6 +77,21 @@ enum Commands {
     },
     /// List all supported password vault providers and discovered local browsers
     Providers,
+    /// Run a strictly in-memory Password Hygiene Audit (reused & weak passwords, zero plaintext logged)
+    Audit {
+        /// Chromium browser to audit (chrome, brave, arc, edge, vivaldi)
+        #[arg(long, default_value = "chrome")]
+        browser: String,
+        /// Browser profile name (default: "Default")
+        #[arg(long, default_value = "Default")]
+        profile: String,
+        /// Optional path to a CSV export (Apple or Chrome) instead of direct SQLite
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Output audit report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn default_state_db_path() -> PathBuf {
@@ -119,6 +134,68 @@ fn main() -> Result<()> {
             }
             let ff = FirefoxProvider::discover_profile_dirs();
             println!("Discovered Firefox Profiles: {}", ff.len());
+            return Ok(());
+        }
+        Commands::Audit {
+            browser,
+            profile,
+            csv,
+            json,
+        } => {
+            let entries = if let Some(csv_path) = csv {
+                ChromeProvider::read_csv_file(&csv_path)
+                    .or_else(|_| ApplePasswordsProvider::read_csv_file(&csv_path))
+                    .with_context(|| format!("Failed to parse CSV at {:?}", csv_path))?
+            } else {
+                let b = ChromiumBrowser::from_id(&browser);
+                let profiles = ChromeProvider::discover_profiles_for_browser(b);
+                let target = profiles
+                    .into_iter()
+                    .find(|p| p.profile_name == profile)
+                    .with_context(|| {
+                        format!("{} profile '{}' not found.", b.display_name(), profile)
+                    })?;
+                let key = ChromeProvider::get_macos_browser_key(b)?;
+                ChromeProvider::read_profile_entries(&target, &key)?
+            };
+
+            let report = PasswordHygieneAuditor::audit(&entries);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+
+            println!("=== passync In-Memory Password Hygiene Audit ===");
+            println!("Total Entries     : {}", report.total_entries);
+            println!("Hygiene Score     : {}/100", report.overall_score);
+            println!(
+                "Reused Passwords  : {} accounts ({} groups)",
+                report.reused_account_count, report.reused_group_count
+            );
+            println!("Weak Passwords    : {}", report.weak_password_count);
+            println!("Strong Passwords  : {}", report.strong_password_count);
+            println!("2FA / TOTP Saved  : {}", report.totp_enabled_count);
+
+            if !report.reused_groups.is_empty() {
+                println!("\nReused Password Groups:");
+                for (i, grp) in report.reused_groups.iter().enumerate() {
+                    let labels: Vec<String> = grp
+                        .accounts
+                        .iter()
+                        .map(|a| format!("{} ({})", a.domain, a.username))
+                        .collect();
+                    println!("  {}. [{} accounts] {}", i + 1, grp.count, labels.join(", "));
+                }
+            }
+            if !report.weak_findings.is_empty() {
+                println!("\nWeak Passwords:");
+                for w in &report.weak_findings {
+                    println!(
+                        "  - {} ({}) — score {}/100 ({})",
+                        w.domain, w.username, w.score, w.reason
+                    );
+                }
+            }
             return Ok(());
         }
         Commands::Status { decrypt_chrome } => {

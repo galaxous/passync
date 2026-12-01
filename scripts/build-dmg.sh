@@ -8,8 +8,8 @@ echo "==> [1/4] Building Frontend UI (ui/dist)..."
 npm --prefix ui install
 npm --prefix ui run build
 
-echo "==> [2/4] Building Release macOS App Bundle (passync.app)..."
-cargo build --release -p passync-app
+echo "==> [2/4] Building Release macOS App Bundle (passync.app + embedded passync CLI)..."
+cargo build --release -p passync-app -p passync-cli
 
 APP_NAME="passync"
 # Priority: 1. APP_VERSION env var, 2. GITHUB_REF_NAME (strip leading 'v'), 3. Cargo.toml version
@@ -30,6 +30,7 @@ rm -rf "$APP_BUNDLE" "$DMG_PATH"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$DMG_DIR"
 
 cp "$ROOT_DIR/target/release/passync-app" "$APP_BUNDLE/Contents/MacOS/passync-app"
+cp "$ROOT_DIR/target/release/passync" "$APP_BUNDLE/Contents/MacOS/passync"
 cp "$ROOT_DIR/crates/passync-app/icons/icon.icns" "$APP_BUNDLE/Contents/Resources/icon.icns"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF

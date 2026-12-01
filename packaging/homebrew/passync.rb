@@ -1,7 +1,7 @@
 cask "passync" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "1.7.0"
+  version "1.8.0"
   sha256 :no_check
 
   url "https://github.com/galaxous/passync/releases/download/v#{version}/passync_#{version}_#{arch}.dmg"
@@ -17,6 +17,7 @@ cask "passync" do
   depends_on macos: ">= :ventura"
 
   app "passync.app"
+  binary "#{appdir}/passync.app/Contents/MacOS/passync"
 
   zap trash: [
     "~/Library/Application Support/com.galaxous.passync",
