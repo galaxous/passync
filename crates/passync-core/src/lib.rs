@@ -8,7 +8,7 @@ pub mod state;
 pub mod watcher;
 
 pub use apple::ApplePasswordsProvider;
-pub use chrome::{ChromeProfileInfo, ChromeProvider};
+pub use chrome::{ChromeProfileInfo, ChromeProvider, ChromiumBrowser};
 pub use merge::{
     ConflictReason, DuplicateWarning, MergeAction, MergePlan, MergeSummary, ResolveOptions,
     ResolvedSyncTargets, ThreeWayMerger,

@@ -22,6 +22,101 @@ pub const CHROME_PBKDF2_ITERATIONS: u32 = 1003;
 pub const CHROME_AES_IV: [u8; 16] = [b' '; 16];
 pub const CHROME_V10_PREFIX: &[u8] = b"v10";
 
+/// Supported Chromium-family browsers on macOS (all share `Login Data` SQLite + `v10` AES-128-CBC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChromiumBrowser {
+    Chrome,
+    Brave,
+    Arc,
+    Edge,
+    Vivaldi,
+}
+
+impl ChromiumBrowser {
+    pub const fn all() -> &'static [ChromiumBrowser] {
+        &[
+            ChromiumBrowser::Chrome,
+            ChromiumBrowser::Brave,
+            ChromiumBrowser::Arc,
+            ChromiumBrowser::Edge,
+            ChromiumBrowser::Vivaldi,
+        ]
+    }
+
+    pub const fn id(&self) -> &'static str {
+        match self {
+            ChromiumBrowser::Chrome => "chrome",
+            ChromiumBrowser::Brave => "brave",
+            ChromiumBrowser::Arc => "arc",
+            ChromiumBrowser::Edge => "edge",
+            ChromiumBrowser::Vivaldi => "vivaldi",
+        }
+    }
+
+    pub fn from_id(id: &str) -> ChromiumBrowser {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "brave" => ChromiumBrowser::Brave,
+            "arc" => ChromiumBrowser::Arc,
+            "edge" | "microsoft-edge" => ChromiumBrowser::Edge,
+            "vivaldi" => ChromiumBrowser::Vivaldi,
+            _ => ChromiumBrowser::Chrome,
+        }
+    }
+
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            ChromiumBrowser::Chrome => "Google Chrome",
+            ChromiumBrowser::Brave => "Brave",
+            ChromiumBrowser::Arc => "Arc",
+            ChromiumBrowser::Edge => "Microsoft Edge",
+            ChromiumBrowser::Vivaldi => "Vivaldi",
+        }
+    }
+
+    pub const fn macos_app_name(&self) -> &'static str {
+        match self {
+            ChromiumBrowser::Chrome => "Google Chrome",
+            ChromiumBrowser::Brave => "Brave Browser",
+            ChromiumBrowser::Arc => "Arc",
+            ChromiumBrowser::Edge => "Microsoft Edge",
+            ChromiumBrowser::Vivaldi => "Vivaldi",
+        }
+    }
+
+    pub const fn keychain_service(&self) -> &'static str {
+        match self {
+            ChromiumBrowser::Chrome => "Chrome Safe Storage",
+            ChromiumBrowser::Brave => "Brave Safe Storage",
+            ChromiumBrowser::Arc => "Arc Safe Storage",
+            ChromiumBrowser::Edge => "Microsoft Edge Safe Storage",
+            ChromiumBrowser::Vivaldi => "Vivaldi Safe Storage",
+        }
+    }
+
+    pub const fn keychain_account(&self) -> &'static str {
+        match self {
+            ChromiumBrowser::Chrome => "Chrome",
+            ChromiumBrowser::Brave => "Brave",
+            ChromiumBrowser::Arc => "Arc",
+            ChromiumBrowser::Edge => "Microsoft Edge",
+            ChromiumBrowser::Vivaldi => "Vivaldi",
+        }
+    }
+
+    pub fn macos_user_data_dir(&self) -> Option<PathBuf> {
+        let home = dirs::home_dir()?;
+        let base = home.join("Library").join("Application Support");
+        Some(match self {
+            ChromiumBrowser::Chrome => base.join("Google").join("Chrome"),
+            ChromiumBrowser::Brave => base.join("BraveSoftware").join("Brave-Browser"),
+            ChromiumBrowser::Arc => base.join("Arc").join("User Data"),
+            ChromiumBrowser::Edge => base.join("Microsoft Edge"),
+            ChromiumBrowser::Vivaldi => base.join("Vivaldi"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChromeProfileInfo {
     pub profile_name: String,
@@ -53,15 +148,30 @@ impl ChromeProvider {
     /// Discovers all Google Chrome profiles on macOS under
     /// `~/Library/Application Support/Google/Chrome/`.
     pub fn discover_profiles() -> Vec<ChromeProfileInfo> {
-        let Some(home) = dirs::home_dir() else {
+        Self::discover_profiles_for_browser(ChromiumBrowser::Chrome)
+    }
+
+    /// Discovers all profiles for a specific Chromium-family browser on macOS
+    /// (Google Chrome, Brave, Arc, Microsoft Edge, Vivaldi).
+    pub fn discover_profiles_for_browser(browser: ChromiumBrowser) -> Vec<ChromeProfileInfo> {
+        let Some(base_dir) = browser.macos_user_data_dir() else {
             return Vec::new();
         };
-        let chrome_base = home
-            .join("Library")
-            .join("Application Support")
-            .join("Google")
-            .join("Chrome");
-        Self::discover_profiles_in_dir(&chrome_base)
+        Self::discover_profiles_in_dir(&base_dir)
+    }
+
+    /// Returns all Chromium-family browsers that have at least one discovered profile on this Mac.
+    pub fn discover_installed_browsers() -> Vec<ChromiumBrowser> {
+        let mut found = Vec::new();
+        for &b in ChromiumBrowser::all() {
+            if !Self::discover_profiles_for_browser(b).is_empty() {
+                found.push(b);
+            }
+        }
+        if found.is_empty() {
+            found.push(ChromiumBrowser::Chrome);
+        }
+        found
     }
 
     pub fn discover_profiles_in_dir(chrome_base: &Path) -> Vec<ChromeProfileInfo> {
@@ -175,20 +285,38 @@ impl ChromeProvider {
     /// Queries the macOS Keychain for `"Chrome Safe Storage"` and derives the 16-byte AES key.
     #[cfg(target_os = "macos")]
     pub fn get_macos_chrome_key() -> Result<Zeroizing<[u8; 16]>> {
+        Self::get_macos_browser_key(ChromiumBrowser::Chrome)
+    }
+
+    /// Queries the macOS Keychain for a specific Chromium-family browser's Safe Storage key
+    /// (e.g. `"Brave Safe Storage"`, `"Arc Safe Storage"`, `"Microsoft Edge Safe Storage"`, `"Vivaldi Safe Storage"`).
+    #[cfg(target_os = "macos")]
+    pub fn get_macos_browser_key(browser: ChromiumBrowser) -> Result<Zeroizing<[u8; 16]>> {
         use security_framework::passwords::get_generic_password;
+        let service = browser.keychain_service();
+        let account = browser.keychain_account();
         let raw_pw = Zeroizing::new(
-            get_generic_password(CHROME_SAFE_STORAGE_SERVICE, CHROME_SAFE_STORAGE_ACCOUNT)
-                .context(
-                    "Could not read 'Chrome Safe Storage' from macOS Keychain. Ensure Google Chrome is installed and you click 'Allow' or 'Always Allow' on the Keychain prompt.",
-                )?,
+            get_generic_password(service, account).with_context(|| {
+                format!(
+                    "Could not read '{}' from macOS Keychain. Ensure {} is installed and you click 'Allow' or 'Always Allow' on the Keychain prompt.",
+                    service,
+                    browser.display_name()
+                )
+            })?,
         );
         Ok(Self::derive_aes128_key(&raw_pw))
     }
 
     #[cfg(not(target_os = "macos"))]
     pub fn get_macos_chrome_key() -> Result<Zeroizing<[u8; 16]>> {
+        Self::get_macos_browser_key(ChromiumBrowser::Chrome)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn get_macos_browser_key(browser: ChromiumBrowser) -> Result<Zeroizing<[u8; 16]>> {
         Err(anyhow!(
-            "macOS Keychain 'Chrome Safe Storage' is only available on macOS"
+            "macOS Keychain '{}' is only available on macOS",
+            browser.keychain_service()
         ))
     }
 

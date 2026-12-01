@@ -4,9 +4,10 @@ mod apple_bridge;
 
 use apple_bridge::{AppleImportProgressEvent, UpdateTarget};
 use passync_core::{
-    ApplePasswordsProvider, ChromeProvider, ConflictReason, CredentialEntry, DuplicateWarning,
-    EntryKey, EphemeralRamDisk, MergeAction, MergePlan, MergeSummary, ProviderSource,
-    RamDiskCsvStatus, RamDiskWatcher, ResolveOptions, ThreeWayMerger, ZeroKnowledgeStateStore,
+    ApplePasswordsProvider, ChromeProvider, ChromiumBrowser, ConflictReason, CredentialEntry,
+    DuplicateWarning, EntryKey, EphemeralRamDisk, MergeAction, MergePlan, MergeSummary,
+    ProviderSource, RamDiskCsvStatus, RamDiskWatcher, ResolveOptions, ThreeWayMerger,
+    ZeroKnowledgeStateStore,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,9 +31,16 @@ struct AppSessionState {
     last_plan: Mutex<Option<MergePlan>>,
     staged_baseline_entries: Mutex<Option<Vec<CredentialEntry>>>,
     watcher_active: Mutex<bool>,
+    active_browser: Mutex<String>,
     active_profile: Mutex<String>,
     available_update_tag: Mutex<Option<String>>,
     tray: Mutex<Option<TrayIcon>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserDto {
+    pub id: String,
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +55,8 @@ pub struct AppStatusDto {
     pub baseline_count: usize,
     pub last_sync_iso: Option<String>,
     pub chrome_running: bool,
+    pub installed_browsers: Vec<BrowserDto>,
+    pub active_browser: String,
     pub chrome_profiles: Vec<String>,
     pub chrome_profile_details: Vec<ChromeProfileDto>,
     pub active_profile: String,
@@ -571,6 +581,7 @@ fn get_app_status(
     app: AppHandle,
     state: State<'_, AppSessionState>,
     profile: Option<String>,
+    browser: Option<String>,
 ) -> Result<AppStatusDto, String> {
     let store =
         ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
@@ -581,7 +592,24 @@ fn get_app_status(
         .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
         .map(|dt| dt.to_rfc3339());
 
-    let profiles = ChromeProvider::discover_profiles();
+    let installed_browsers: Vec<BrowserDto> = ChromeProvider::discover_installed_browsers()
+        .into_iter()
+        .map(|b| BrowserDto {
+            id: b.id().to_string(),
+            display_name: b.display_name().to_string(),
+        })
+        .collect();
+
+    let active_browser_id = if let Some(b) = browser {
+        let normalized = ChromiumBrowser::from_id(&b).id().to_string();
+        *state.active_browser.lock().unwrap() = normalized.clone();
+        normalized
+    } else {
+        state.active_browser.lock().unwrap().clone()
+    };
+    let browser_enum = ChromiumBrowser::from_id(&active_browser_id);
+
+    let profiles = ChromeProvider::discover_profiles_for_browser(browser_enum);
     let profile_names: Vec<String> = profiles.iter().map(|p| p.profile_name.clone()).collect();
     let profile_details: Vec<ChromeProfileDto> = profiles
         .iter()
@@ -592,10 +620,22 @@ fn get_app_status(
         .collect();
 
     let active_profile = if let Some(p) = profile {
-        *state.active_profile.lock().unwrap() = p.clone();
-        p
+        let chosen = if profile_names.contains(&p) || profile_names.is_empty() {
+            p
+        } else {
+            profile_names[0].clone()
+        };
+        *state.active_profile.lock().unwrap() = chosen.clone();
+        chosen
     } else {
-        state.active_profile.lock().unwrap().clone()
+        let current = state.active_profile.lock().unwrap().clone();
+        if profile_names.contains(&current) || profile_names.is_empty() {
+            current
+        } else {
+            let first = profile_names[0].clone();
+            *state.active_profile.lock().unwrap() = first.clone();
+            first
+        }
     };
 
     let guard = state.ramdisk.lock().unwrap();
@@ -637,6 +677,8 @@ fn get_app_status(
         baseline_count,
         last_sync_iso,
         chrome_running: ChromeProvider::is_chrome_running(),
+        installed_browsers,
+        active_browser: active_browser_id,
         chrome_profiles: profile_names,
         chrome_profile_details: profile_details,
         active_profile,
@@ -674,7 +716,7 @@ fn mount_ramdisk_session(
     if let Some(mp) = mount_point_opt {
         attach_ramdisk_watcher(&app, mp);
     }
-    get_app_status(app, state, profile)
+    get_app_status(app, state, profile, None)
 }
 
 #[tauri::command]
@@ -690,7 +732,7 @@ fn unmount_ramdisk_session(
             rd.zeroize_and_unmount().map_err(|e| e.to_string())?;
         }
     }
-    get_app_status(app, state, profile)
+    get_app_status(app, state, profile, None)
 }
 
 /// Quick Push (Option B): Reads Chrome passwords directly via SQLite + macOS Keychain
@@ -701,22 +743,29 @@ fn load_chrome_quick_push(
     app: AppHandle,
     state: State<'_, AppSessionState>,
     profile: String,
+    browser: Option<String>,
 ) -> Result<QuickPushResponseDto, String> {
     let store =
         ZeroKnowledgeStateStore::open(&default_state_db_path()).map_err(|e| e.to_string())?;
     let baseline = store.load_all_records().map_err(|e| e.to_string())?;
 
-    let profiles = ChromeProvider::discover_profiles();
+    let browser_id = browser.unwrap_or_else(|| state.active_browser.lock().unwrap().clone());
+    let browser_enum = ChromiumBrowser::from_id(&browser_id);
+    *state.active_browser.lock().unwrap() = browser_enum.id().to_string();
+
+    let profiles = ChromeProvider::discover_profiles_for_browser(browser_enum);
     let target_prof = profiles
         .into_iter()
         .find(|p| p.profile_name == profile)
         .ok_or_else(|| {
             format!(
-                "Chrome profile '{}' not found in ~/Library/Application Support/Google/Chrome",
+                "{} profile '{}' not found.",
+                browser_enum.display_name(),
                 profile
             )
         })?;
-    let aes_key = ChromeProvider::get_macos_chrome_key().map_err(|e| e.to_string())?;
+    let aes_key =
+        ChromeProvider::get_macos_browser_key(browser_enum).map_err(|e| e.to_string())?;
     let chrome_entries =
         ChromeProvider::read_profile_entries(&target_prof, &aes_key).map_err(|e| e.to_string())?;
 
@@ -1210,17 +1259,21 @@ fn compute_three_way_diff(
     let chrome_entries = if let Some(chrome_csv_path) = auto_chrome_csv.filter(|p| p.exists()) {
         ChromeProvider::read_csv_file(&chrome_csv_path).map_err(|e| e.to_string())?
     } else {
-        let profiles = ChromeProvider::discover_profiles();
+        let browser_id = state.active_browser.lock().unwrap().clone();
+        let browser_enum = ChromiumBrowser::from_id(&browser_id);
+        let profiles = ChromeProvider::discover_profiles_for_browser(browser_enum);
         let target_prof = profiles
             .into_iter()
             .find(|p| p.profile_name == profile)
             .ok_or_else(|| {
                 format!(
-                    "Chrome profile '{}' not found in ~/Library/Application Support/Google/Chrome",
+                    "{} profile '{}' not found.",
+                    browser_enum.display_name(),
                     profile
                 )
             })?;
-        let aes_key = ChromeProvider::get_macos_chrome_key().map_err(|e| e.to_string())?;
+        let aes_key =
+            ChromeProvider::get_macos_browser_key(browser_enum).map_err(|e| e.to_string())?;
         ChromeProvider::read_profile_entries(&target_prof, &aes_key).map_err(|e| e.to_string())?
     };
 
@@ -1734,6 +1787,7 @@ fn main() {
             last_plan: Mutex::new(None),
             staged_baseline_entries: Mutex::new(None),
             watcher_active: Mutex::new(false),
+            active_browser: Mutex::new("chrome".to_string()),
             active_profile: Mutex::new("Default".to_string()),
             available_update_tag: Mutex::new(None),
             tray: Mutex::new(None),

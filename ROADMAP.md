@@ -37,8 +37,8 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
   - Supports self-hosted Vaultwarden instances seamlessly.
 - [ ] **Mozilla Firefox (`FirefoxProvider`)**
   - Read `~/Library/Application Support/Firefox/Profiles/*/logins.json` and decrypt via NSS `key4.db` (or RAM-disk CSV export).
-- [ ] **Brave / Arc / Edge / Vivaldi (Chromium Family)**
-  - Parameterize `ChromeProvider` with `(app_support_dir, keychain_service, keychain_account)` (e.g., `"Brave Safe Storage"`, `"Microsoft Edge Safe Storage"`).
+- [x] **Brave / Arc / Edge / Vivaldi (Chromium Family)**
+  - Parameterized `ChromeProvider` with `ChromiumBrowser` (`Chrome`, `Brave`, `Arc`, `Edge`, `Vivaldi`) including automatic installed browser discovery, per-browser `Safe Storage` Keychain decryption, and UI browser switcher (`v1.2.0`).
 
 ---
 

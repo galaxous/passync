@@ -24,6 +24,11 @@ import {
   Send,
 } from "lucide-react";
 
+interface BrowserDto {
+  id: string;
+  display_name: string;
+}
+
 interface ChromeProfileDto {
   profile_name: string;
   display_name: string;
@@ -34,6 +39,8 @@ interface AppStatusDto {
   baseline_count: number;
   last_sync_iso: string | null;
   chrome_running: boolean;
+  installed_browsers: BrowserDto[];
+  active_browser: string;
   chrome_profiles: string[];
   chrome_profile_details: ChromeProfileDto[];
   active_profile: string;
@@ -165,6 +172,7 @@ type TwoWayFilterTab = "changes" | "additions" | "updates" | "deletions" | "conf
 export default function App() {
   const [mode, setMode] = useState<AppMode>("quick_push");
   const [status, setStatus] = useState<AppStatusDto | null>(null);
+  const [selectedBrowser, setSelectedBrowser] = useState<string>("chrome");
   const [selectedProfile, setSelectedProfile] = useState<string>("Default");
   const [loading, setLoading] = useState<boolean>(false);
   const [banner, setBanner] = useState<{ type: "info" | "success" | "error"; text: string } | null>(
@@ -195,12 +203,16 @@ export default function App() {
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [appleProgress, setAppleProgress] = useState<AppleImportProgressEvent | null>(null);
 
-  const refreshStatus = async (prof?: string) => {
+  const refreshStatus = async (prof?: string, browser?: string) => {
     try {
       const s = await invoke<AppStatusDto>("get_app_status", {
         profile: prof || selectedProfile,
+        browser: browser || selectedBrowser,
       });
       setStatus(s);
+      if (s.active_browser && !browser) {
+        setSelectedBrowser(s.active_browser);
+      }
       if (s.active_profile && !prof) {
         setSelectedProfile(s.active_profile);
       }
@@ -211,14 +223,16 @@ export default function App() {
     }
   };
 
-  const loadQuickPushList = async (prof?: string) => {
+  const loadQuickPushList = async (prof?: string, browser?: string) => {
     const targetProf = prof || selectedProfile;
+    const targetBrowser = browser || selectedBrowser;
     setLoading(true);
     setBanner(null);
     setQpStaged(null);
     try {
       const res = await invoke<QuickPushResponseDto>("load_chrome_quick_push", {
         profile: targetProf,
+        browser: targetBrowser,
       });
       setQuickPush(res);
       // Pre-select updated & new items if there are <= 15 of them; otherwise let user pick/select all
@@ -230,7 +244,7 @@ export default function App() {
         }
       }
       setQpSelected(initialSel);
-      await refreshStatus(targetProf);
+      await refreshStatus(targetProf, targetBrowser);
     } catch (e: any) {
       setBanner({ type: "error", text: String(e) });
     } finally {
@@ -729,11 +743,32 @@ export default function App() {
 
         {/* Right Status Pills */}
         <div className="flex items-center gap-2 text-xs">
+          {(status?.installed_browsers?.length ?? 0) > 1 && (
+            <select
+              value={selectedBrowser}
+              onChange={async (e) => {
+                const nextBrowser = e.target.value;
+                setSelectedBrowser(nextBrowser);
+                const s = await refreshStatus(undefined, nextBrowser);
+                const nextProf = s?.active_profile || "Default";
+                setSelectedProfile(nextProf);
+                await loadQuickPushList(nextProf, nextBrowser);
+              }}
+              className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500 max-w-[140px]"
+              title="Active Chromium Browser (Chrome / Brave / Arc / Edge / Vivaldi)"
+            >
+              {status!.installed_browsers.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.display_name}
+                </option>
+              ))}
+            </select>
+          )}
           <select
             value={selectedProfile}
             onChange={(e) => {
               setSelectedProfile(e.target.value);
-              loadQuickPushList(e.target.value);
+              loadQuickPushList(e.target.value, selectedBrowser);
             }}
             className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500 max-w-[175px]"
             title="Active Google Chrome Profile"

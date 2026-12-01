@@ -449,3 +449,23 @@ fn test_ephemeral_ramdisk_lifecycle_if_permitted() {
         assert!(!mount_point.exists());
     }
 }
+
+#[test]
+fn test_chromium_family_browser_metadata_and_discovery() {
+    use passync_core::ChromiumBrowser;
+
+    assert_eq!(ChromiumBrowser::all().len(), 5);
+    assert_eq!(ChromiumBrowser::from_id("brave"), ChromiumBrowser::Brave);
+    assert_eq!(ChromiumBrowser::from_id("arc"), ChromiumBrowser::Arc);
+    assert_eq!(ChromiumBrowser::from_id("edge"), ChromiumBrowser::Edge);
+    assert_eq!(ChromiumBrowser::from_id("vivaldi"), ChromiumBrowser::Vivaldi);
+    assert_eq!(ChromiumBrowser::from_id("unknown"), ChromiumBrowser::Chrome);
+
+    assert_eq!(ChromiumBrowser::Brave.keychain_service(), "Brave Safe Storage");
+    assert_eq!(ChromiumBrowser::Arc.keychain_service(), "Arc Safe Storage");
+    assert_eq!(ChromiumBrowser::Edge.keychain_service(), "Microsoft Edge Safe Storage");
+    assert_eq!(ChromiumBrowser::Vivaldi.keychain_service(), "Vivaldi Safe Storage");
+
+    let installed = passync_core::ChromeProvider::discover_installed_browsers();
+    assert!(!installed.is_empty());
+}
