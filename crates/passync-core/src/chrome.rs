@@ -19,8 +19,11 @@ pub const CHROME_SAFE_STORAGE_SERVICE: &str = "Chrome Safe Storage";
 pub const CHROME_SAFE_STORAGE_ACCOUNT: &str = "Chrome";
 pub const CHROME_PBKDF2_SALT: &[u8] = b"saltysalt";
 pub const CHROME_PBKDF2_ITERATIONS: u32 = 1003;
+pub const CHROME_LINUX_PBKDF2_ITERATIONS: u32 = 1;
+pub const CHROME_LINUX_DEFAULT_SECRET: &[u8] = b"peanuts";
 pub const CHROME_AES_IV: [u8; 16] = [b' '; 16];
 pub const CHROME_V10_PREFIX: &[u8] = b"v10";
+pub const CHROME_V11_PREFIX: &[u8] = b"v11";
 
 /// Supported Chromium-family browsers on macOS (all share `Login Data` SQLite + `v10` AES-128-CBC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -315,6 +318,93 @@ impl ChromeProvider {
         derived
     }
 
+    /// Derives Chromium Linux's 16-byte AES-128 key (`PBKDF2-HMAC-SHA1(secret, "saltysalt", 1, 16)`).
+    /// When GNOME Keyring / Secret Service is not used, Chromium Linux uses `"peanuts"`.
+    pub fn derive_linux_aes128_key(secret: &[u8]) -> Zeroizing<[u8; 16]> {
+        let effective = if secret.is_empty() {
+            CHROME_LINUX_DEFAULT_SECRET
+        } else {
+            secret
+        };
+        let mut derived = Zeroizing::new([0u8; 16]);
+        pbkdf2_hmac::<Sha1>(
+            effective,
+            CHROME_PBKDF2_SALT,
+            CHROME_LINUX_PBKDF2_ITERATIONS,
+            &mut *derived,
+        );
+        derived
+    }
+
+    /// Queries Linux Secret Service (`secret-tool`) for a Chromium browser's Safe Storage secret,
+    /// falling back to Chromium's default `"peanuts"` key when no keyring entry is present.
+    #[cfg(target_os = "linux")]
+    pub fn get_linux_browser_key(browser: ChromiumBrowser) -> Result<Zeroizing<[u8; 16]>> {
+        let app_attr = match browser {
+            ChromiumBrowser::Chrome => "chrome",
+            ChromiumBrowser::Brave => "brave",
+            ChromiumBrowser::Arc => "arc",
+            ChromiumBrowser::Edge => "edge",
+            ChromiumBrowser::Vivaldi => "vivaldi",
+        };
+        if let Ok(out) = std::process::Command::new("secret-tool")
+            .args(["lookup", "application", app_attr])
+            .output()
+        {
+            if out.status.success() && !out.stdout.is_empty() {
+                let raw = Zeroizing::new(out.stdout);
+                return Ok(Self::derive_linux_aes128_key(&raw));
+            }
+        }
+        Ok(Self::derive_linux_aes128_key(CHROME_LINUX_DEFAULT_SECRET))
+    }
+
+    /// Extracts the raw Windows DPAPI ciphertext from Chromium's `Local State` JSON
+    /// (`os_crypt.encrypted_key`, base64-decoded with the leading 5-byte `"DPAPI"` header stripped).
+    pub fn extract_windows_dpapi_key_from_local_state(local_state_json: &str) -> Result<Vec<u8>> {
+        let json: serde_json::Value = serde_json::from_str(local_state_json)
+            .context("Failed to parse Chromium Local State JSON")?;
+        let b64 = json
+            .get("os_crypt")
+            .and_then(|o| o.get("encrypted_key"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing os_crypt.encrypted_key in Local State"))?;
+
+        let decoded = Self::decode_base64_simple(b64)?;
+        if decoded.len() <= 5 || &decoded[..5] != b"DPAPI" {
+            return Err(anyhow!(
+                "os_crypt.encrypted_key does not start with 'DPAPI' header"
+            ));
+        }
+        Ok(decoded[5..].to_vec())
+    }
+
+    fn decode_base64_simple(input: &str) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((input.len() * 3) / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in input.bytes() {
+            if b.is_ascii_whitespace() || b == b'=' {
+                continue;
+            }
+            let val = match b {
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'a'..=b'z' => (b - b'a' + 26) as u32,
+                b'0'..=b'9' => (b - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(anyhow!("Invalid base64 character in encrypted_key")),
+            };
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        Ok(out)
+    }
+
     /// Queries the macOS Keychain for `"Chrome Safe Storage"` and derives the 16-byte AES key.
     #[cfg(target_os = "macos")]
     pub fn get_macos_chrome_key() -> Result<Zeroizing<[u8; 16]>> {
@@ -353,7 +443,7 @@ impl ChromeProvider {
         ))
     }
 
-    /// Decrypts a Chrome `v10` AES-128-CBC encrypted password blob in memory.
+    /// Decrypts a Chrome `v10` (macOS/Linux) or `v11` (Linux Secret Service) AES-128-CBC encrypted password blob in memory.
     pub fn decrypt_v10_password(
         encrypted_blob: &[u8],
         aes_key: &[u8; 16],
@@ -361,14 +451,18 @@ impl ChromeProvider {
         if encrypted_blob.is_empty() {
             return Ok(Zeroizing::new(String::new()));
         }
-        if !encrypted_blob.starts_with(CHROME_V10_PREFIX) {
+        let prefix_len = if encrypted_blob.starts_with(CHROME_V10_PREFIX) {
+            CHROME_V10_PREFIX.len()
+        } else if encrypted_blob.starts_with(CHROME_V11_PREFIX) {
+            CHROME_V11_PREFIX.len()
+        } else {
             // Fallback if unencrypted UTF-8
             let s = String::from_utf8(encrypted_blob.to_vec())
-                .context("Chrome password blob lacks 'v10' header and is not valid UTF-8")?;
+                .context("Chrome password blob lacks 'v10'/'v11' header and is not valid UTF-8")?;
             return Ok(Zeroizing::new(s));
-        }
+        };
 
-        let ciphertext = &encrypted_blob[CHROME_V10_PREFIX.len()..];
+        let ciphertext = &encrypted_blob[prefix_len..];
         let mut buf = Zeroizing::new(ciphertext.to_vec());
         let decrypted_slice = Aes128CbcDec::new(aes_key.into(), &CHROME_AES_IV.into())
             .decrypt_padded_mut::<Pkcs7>(&mut buf)

@@ -597,3 +597,22 @@ fn test_keepassxc_csv_round_trip_with_native_totp() {
         Some("otpauth://totp/Panel:ops?secret=KPXSECRET999")
     );
 }
+
+#[test]
+fn test_linux_v11_decryption_and_windows_dpapi_local_state_extraction() {
+    use passync_core::ChromeProvider;
+
+    // 1. Linux 1-iteration PBKDF2 ("peanuts") + v11 prefix round-trip
+    let linux_key = ChromeProvider::derive_linux_aes128_key(b"peanuts");
+    let mut v11_blob = ChromeProvider::encrypt_v10_password("LinuxSecret#2026", &linux_key);
+    v11_blob[0..3].copy_from_slice(b"v11");
+    let decrypted = ChromeProvider::decrypt_v10_password(&v11_blob, &linux_key).unwrap();
+    assert_eq!(decrypted.as_str(), "LinuxSecret#2026");
+
+    // 2. Windows Local State `os_crypt.encrypted_key` DPAPI payload extraction
+    // Base64("DPAPI\x01\x02\x03\x04") == "RFBBUEkBAgME"
+    let fake_local_state = r#"{"os_crypt":{"encrypted_key":"RFBBUEkBAgME"}}"#;
+    let dpapi_blob =
+        ChromeProvider::extract_windows_dpapi_key_from_local_state(fake_local_state).unwrap();
+    assert_eq!(dpapi_blob, vec![1u8, 2, 3, 4]);
+}

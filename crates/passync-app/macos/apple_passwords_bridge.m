@@ -602,8 +602,9 @@ PassyncBridgeResult passync_apply_to_apple_passwords(
         int elapsedMs = 0;
         AXUIElementRef importItem = NULL;
 
+        // Activate ONCE before waiting so we never steal focus from macOS Touch ID / Use Password sheet
+        [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
         while (elapsedMs < timeoutMs) {
-            [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
             AXUIElementRef candidate = find_import_menu_item(appEl);
             if (candidate) {
                 if (ax_bool_attr(candidate, kAXEnabledAttribute)) {
@@ -841,8 +842,9 @@ PassyncBridgeResult passync_export_from_apple_passwords(
         int elapsedMs = 0;
         AXUIElementRef exportItem = NULL;
 
+        // Activate ONCE before waiting so we never steal focus from macOS Touch ID / Use Password sheet
+        [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
         while (elapsedMs < timeoutMs) {
-            [pwApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
             AXUIElementRef candidate = find_export_menu_item(appEl);
             if (candidate) {
                 if (ax_bool_attr(candidate, kAXEnabledAttribute)) {

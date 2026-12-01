@@ -26,8 +26,12 @@
 
 ## Quick Start
 
-### Option 1: One-Line Install & Update (Recommended — Zero Quarantine / Preserves macOS Permissions)
-Installs or updates the latest GitHub Release (`passync.app`) directly into `/Applications/passync.app`, strips browser quarantine flags, and preserves all your macOS Full Disk Access / App Data / Keychain permissions across updates:
+### Option 1: Homebrew Cask or One-Line Install & Update (Recommended — Zero Quarantine / Preserves macOS Permissions)
+Install via Homebrew Cask:
+```bash
+brew install --cask galaxous/tap/passync
+```
+Or install/update the latest GitHub Release (`passync.app`) directly into `/Applications/passync.app`, stripping browser quarantine flags and preserving all your macOS Full Disk Access / Accessibility / Keychain permissions across updates:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/galaxous/passync/main/scripts/update.sh | bash
 ```
