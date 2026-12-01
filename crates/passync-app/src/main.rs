@@ -5,9 +5,9 @@ mod apple_bridge;
 use apple_bridge::{AppleImportProgressEvent, UpdateTarget};
 use passync_core::{
     ApplePasswordsProvider, ChromeProvider, ChromiumBrowser, ConflictReason, CredentialEntry,
-    DuplicateWarning, EntryKey, EphemeralRamDisk, MergeAction, MergePlan, MergeSummary,
-    ProviderSource, RamDiskCsvStatus, RamDiskWatcher, ResolveOptions, ThreeWayMerger,
-    ZeroKnowledgeStateStore,
+    DuplicateWarning, EntryKey, EphemeralRamDisk, HygieneAuditReport, MergeAction, MergePlan,
+    MergeSummary, PasswordHygieneAuditor, ProviderSource, RamDiskCsvStatus, RamDiskWatcher,
+    ResolveOptions, ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1483,6 +1483,16 @@ fn commit_staged_baseline(
     })
 }
 
+/// Runs a strictly in-memory Password Hygiene Audit on the currently loaded browser vault
+/// using an ephemeral random BLAKE3 key (zero plaintext logged or persisted).
+#[tauri::command]
+fn run_password_hygiene_audit(
+    state: State<'_, AppSessionState>,
+) -> Result<HygieneAuditReport, String> {
+    let entries = state.last_chrome_entries.lock().unwrap().clone();
+    Ok(PasswordHygieneAuditor::audit(&entries))
+}
+
 #[tauri::command]
 fn open_external_deep_link(target: String, domain: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -1932,6 +1942,7 @@ fn main() {
             compute_three_way_diff,
             stage_sync_plan,
             commit_staged_baseline,
+            run_password_hygiene_audit,
             open_external_deep_link,
             install_latest_github_release
         ])

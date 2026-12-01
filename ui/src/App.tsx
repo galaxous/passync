@@ -165,7 +165,40 @@ interface RamDiskCsvStatus {
   chrome_csv_name: string | null;
 }
 
-type AppMode = "quick_push" | "two_way";
+interface AuditAccountRef {
+  domain: string;
+  username: string;
+  title: string;
+  url: string;
+}
+
+interface ReusedPasswordGroup {
+  count: number;
+  accounts: AuditAccountRef[];
+}
+
+interface WeakPasswordFinding {
+  domain: string;
+  username: string;
+  title: string;
+  length: number;
+  score: number;
+  reason: string;
+}
+
+interface HygieneAuditReport {
+  total_entries: number;
+  overall_score: number;
+  reused_group_count: number;
+  reused_account_count: number;
+  weak_password_count: number;
+  strong_password_count: number;
+  totp_enabled_count: number;
+  reused_groups: ReusedPasswordGroup[];
+  weak_findings: WeakPasswordFinding[];
+}
+
+type AppMode = "quick_push" | "two_way" | "audit";
 type QuickFilter = "pending" | "updated" | "new" | "synced" | "all";
 type TwoWayFilterTab = "changes" | "additions" | "updates" | "deletions" | "conflicts" | "in_sync";
 
@@ -202,6 +235,16 @@ export default function App() {
   // Shared reveal password state & live Apple Passwords Touch ID bridge progress
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [appleProgress, setAppleProgress] = useState<AppleImportProgressEvent | null>(null);
+  const [auditReport, setAuditReport] = useState<HygieneAuditReport | null>(null);
+
+  const runHygieneAudit = async () => {
+    try {
+      const report = await invoke<HygieneAuditReport>("run_password_hygiene_audit");
+      setAuditReport(report);
+    } catch (e: any) {
+      setBanner({ type: "error", text: String(e) });
+    }
+  };
 
   const refreshStatus = async (prof?: string, browser?: string) => {
     try {
@@ -738,6 +781,21 @@ export default function App() {
           >
             <ArrowLeftRight className="w-3.5 h-3.5" />
             <span>Full 2-Way Sync (iCloud ↔ Chrome)</span>
+          </button>
+          <button
+            onClick={() => {
+              setMode("audit");
+              setBanner(null);
+              runHygieneAudit();
+            }}
+            className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition ${
+              mode === "audit"
+                ? "bg-amber-600 text-white shadow-sm"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Hygiene Audit</span>
           </button>
         </div>
 
@@ -1573,6 +1631,149 @@ export default function App() {
               </div>
             )}
           </main>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODE 3: PASSWORD HYGIENE AUDIT (IN-MEMORY KEYED BLAKE3 — ZERO DISK)
+         ===================================================================== */}
+      {mode === "audit" && (
+        <div className="flex-1 flex flex-col overflow-auto px-6 py-4 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-white">
+                In-Memory Password Hygiene Audit
+              </h2>
+              <p className="text-xs text-slate-400">
+                Detects reused &amp; weak passwords strictly in RAM using ephemeral BLAKE3 hashes
+                (never logs or persists plaintext).
+              </p>
+            </div>
+            <button
+              onClick={runHygieneAudit}
+              disabled={loading}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Re-run Audit</span>
+            </button>
+          </div>
+
+          {auditReport && (
+            <>
+              <div className="grid grid-cols-4 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                  <div className="text-slate-400">Hygiene Score</div>
+                  <div
+                    className={`text-2xl font-bold mt-1 ${
+                      auditReport.overall_score >= 80
+                        ? "text-emerald-400"
+                        : auditReport.overall_score >= 55
+                        ? "text-amber-400"
+                        : "text-rose-400"
+                    }`}
+                  >
+                    {auditReport.overall_score}/100
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                  <div className="text-slate-400">Reused Passwords</div>
+                  <div className="text-2xl font-bold mt-1 text-amber-300">
+                    {auditReport.reused_account_count}{" "}
+                    <span className="text-xs font-normal text-slate-500">
+                      ({auditReport.reused_group_count} groups)
+                    </span>
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                  <div className="text-slate-400">Weak Passwords</div>
+                  <div className="text-2xl font-bold mt-1 text-rose-400">
+                    {auditReport.weak_password_count}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                  <div className="text-slate-400">Strong / Total</div>
+                  <div className="text-2xl font-bold mt-1 text-emerald-400">
+                    {auditReport.strong_password_count}{" "}
+                    <span className="text-xs font-normal text-slate-500">
+                      / {auditReport.total_entries}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {auditReport.reused_groups.length > 0 && (
+                <div className="rounded-xl border border-amber-500/30 bg-slate-900/60 p-4 space-y-2 text-xs">
+                  <h3 className="font-semibold text-amber-300 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>Reused Password Groups ({auditReport.reused_group_count})</span>
+                  </h3>
+                  <div className="space-y-2">
+                    {auditReport.reused_groups.map((grp, idx) => (
+                      <div
+                        key={idx}
+                        className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800"
+                      >
+                        <div className="text-[11px] font-semibold text-amber-200 mb-1">
+                          Shared across {grp.count} accounts:
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {grp.accounts.map((acc, j) => (
+                            <span
+                              key={j}
+                              className="px-2 py-0.5 rounded bg-slate-800 text-slate-200 font-mono text-[11px]"
+                            >
+                              {acc.domain} ({acc.username || "—"})
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {auditReport.weak_findings.length > 0 && (
+                <div className="rounded-xl border border-rose-500/30 bg-slate-900/60 overflow-hidden text-xs">
+                  <div className="px-4 py-2.5 border-b border-slate-800 font-semibold text-rose-300 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>Weak Passwords ({auditReport.weak_findings.length})</span>
+                  </div>
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                        <th className="py-2 px-4">Domain &amp; Username</th>
+                        <th className="py-2 px-4">Length</th>
+                        <th className="py-2 px-4">Score</th>
+                        <th className="py-2 px-4">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {auditReport.weak_findings.map((w, idx) => (
+                        <tr key={idx}>
+                          <td className="py-2 px-4">
+                            <span className="font-medium text-white">{w.domain}</span>{" "}
+                            <span className="text-slate-400 font-mono text-[11px]">
+                              ({w.username})
+                            </span>
+                          </td>
+                          <td className="py-2 px-4 text-slate-300">{w.length}</td>
+                          <td className="py-2 px-4 font-semibold text-rose-400">{w.score}/100</td>
+                          <td className="py-2 px-4 text-slate-300">{w.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {auditReport.reused_groups.length === 0 && auditReport.weak_findings.length === 0 && (
+                <div className="p-8 rounded-xl border border-emerald-500/30 bg-emerald-950/20 text-center text-emerald-300 text-sm">
+                  All {auditReport.total_entries} passwords in this profile are unique and strong!
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

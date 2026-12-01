@@ -31,10 +31,8 @@ This document serves as a reference and TODO list for both maintainers and open-
 
 Contributors can implement `passync_core::PasswordProvider` in `crates/passync-core/src/<provider>.rs`:
 
-- [ ] **Bitwarden / Vaultwarden (`BitwardenProvider`)**
-  - Support both `bw` CLI (`bw export --format json` / `bw sync`) and Bitwarden JSON/CSV exports on `/Volumes/PassyncRAM`.
-  - Native `supports_native_totp: true` (maps Bitwarden `login.totp` directly to `CredentialEntry::otp_auth`).
-  - Supports self-hosted Vaultwarden instances seamlessly.
+- [x] **Bitwarden / Vaultwarden (`BitwardenProvider`)**
+  - Implemented `BitwardenProvider` in `crates/passync-core/src/bitwarden.rs` supporting both Bitwarden/Vaultwarden JSON & CSV exports with native TOTP (`login.totp` / `login_totp`) preservation (`v1.3.0`).
 - [ ] **Mozilla Firefox (`FirefoxProvider`)**
   - Read `~/Library/Application Support/Firefox/Profiles/*/logins.json` and decrypt via NSS `key4.db` (or RAM-disk CSV export).
 - [x] **Brave / Arc / Edge / Vivaldi (Chromium Family)**
@@ -59,8 +57,8 @@ Contributors can implement `passync_core::PasswordProvider` in `crates/passync-c
   - Once an Apple Developer Program account is active, add `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_SPECIFIC_PASSWORD` to GitHub Secrets (`scripts/build-dmg.sh` already supports automated notarization & stapling!).
 - [ ] **Homebrew Cask Tap (`galaxous/homebrew-tap`)**
   - Publish a Homebrew Cask formula so users can install via `brew install --cask galaxous/tap/passync`.
-- [ ] **Passkey & Password Hygiene Audit View**
-  - Flag reused passwords across different domains and weak passwords strictly in memory (using keyed hashes, never logging plaintext).
+- [x] **Passkey & Password Hygiene Audit View**
+  - Implemented in-memory `PasswordHygieneAuditor` (ephemeral keyed BLAKE3 reuse detection + weak password scoring, never logging plaintext) and live **Hygiene Audit** tab in the UI (`v1.3.0`).
 - [ ] **Cross-Platform Support (Linux / Windows)**
   - Linux `tmpfs` (`/dev/shm`) + Secret Service (`libsecret`) and Windows DPAPI + Chrome `Login Data` support.
 

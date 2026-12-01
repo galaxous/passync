@@ -469,3 +469,64 @@ fn test_chromium_family_browser_metadata_and_discovery() {
     let installed = passync_core::ChromeProvider::discover_installed_browsers();
     assert!(!installed.is_empty());
 }
+
+#[test]
+fn test_bitwarden_json_and_csv_round_trip_with_native_totp() {
+    use passync_core::{BitwardenProvider, CredentialEntry};
+
+    let entries = vec![CredentialEntry::new(
+        "GitHub",
+        "https://github.com/login",
+        "alice@example.com",
+        "Super$tr0ngPass!2026",
+        "Work account",
+        Some("otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub".to_string()),
+    )];
+
+    // JSON round-trip
+    let mut json_buf = Vec::new();
+    BitwardenProvider::write_json_to_writer(&mut json_buf, &entries).unwrap();
+    let parsed_json = BitwardenProvider::read_json_from_reader(json_buf.as_slice()).unwrap();
+    assert_eq!(parsed_json.len(), 1);
+    assert_eq!(parsed_json[0].password(), "Super$tr0ngPass!2026");
+    assert_eq!(
+        parsed_json[0].otp_auth(),
+        Some("otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub")
+    );
+
+    // CSV round-trip
+    let mut csv_buf = Vec::new();
+    BitwardenProvider::write_csv_to_writer(&mut csv_buf, &entries).unwrap();
+    let parsed_csv = BitwardenProvider::read_csv_from_reader(csv_buf.as_slice()).unwrap();
+    assert_eq!(parsed_csv.len(), 1);
+    assert_eq!(parsed_csv[0].username, "alice@example.com");
+    assert_eq!(parsed_csv[0].otp_auth(), parsed_json[0].otp_auth());
+}
+
+#[test]
+fn test_password_hygiene_auditor_detects_reused_and_weak_passwords() {
+    use passync_core::{CredentialEntry, PasswordHygieneAuditor};
+
+    let entries = vec![
+        CredentialEntry::new("SiteA", "https://a.example.com", "u1", "password", "", None),
+        CredentialEntry::new("SiteB", "https://b.example.com", "u2", "Reused$ecret99!", "", None),
+        CredentialEntry::new("SiteC", "https://c.example.com", "u3", "Reused$ecret99!", "", None),
+        CredentialEntry::new(
+            "SiteD",
+            "https://d.example.com",
+            "u4",
+            "UniqueVery$trong2026!",
+            "",
+            Some("otpauth://totp/D:u4?secret=ABC".to_string()),
+        ),
+    ];
+
+    let report = PasswordHygieneAuditor::audit(&entries);
+    assert_eq!(report.total_entries, 4);
+    assert_eq!(report.reused_group_count, 1);
+    assert_eq!(report.reused_account_count, 2);
+    assert_eq!(report.weak_password_count, 1);
+    assert_eq!(report.strong_password_count, 3);
+    assert_eq!(report.totp_enabled_count, 1);
+    assert!(report.overall_score < 100);
+}

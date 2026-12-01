@@ -1,4 +1,6 @@
 pub mod apple;
+pub mod audit;
+pub mod bitwarden;
 pub mod chrome;
 pub mod merge;
 pub mod model;
@@ -8,6 +10,11 @@ pub mod state;
 pub mod watcher;
 
 pub use apple::ApplePasswordsProvider;
+pub use audit::{
+    AuditAccountRef, HygieneAuditReport, PasswordHygieneAuditor, ReusedPasswordGroup,
+    WeakPasswordFinding,
+};
+pub use bitwarden::BitwardenProvider;
 pub use chrome::{ChromeProfileInfo, ChromeProvider, ChromiumBrowser};
 pub use merge::{
     ConflictReason, DuplicateWarning, MergeAction, MergePlan, MergeSummary, ResolveOptions,
