@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use passync_core::{
     ApplePasswordsProvider, BitwardenProvider, ChromeProvider, ChromiumBrowser, EphemeralRamDisk,
     FirefoxProvider, KeePassXCProvider, MergeAction, OnePasswordProvider, PasswordHygieneAuditor,
-    PasswordProvider, ProtonPassProvider, ProviderSource, ThreeWayMerger, ZeroKnowledgeStateStore,
+    PasswordProvider, ProtonPassProvider, ProviderSource, RamDiskWatcher, ThreeWayMerger,
+    ZeroKnowledgeStateStore,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -290,22 +291,40 @@ fn main() -> Result<()> {
                 ramdisk.device_node()
             );
 
-            let apple_path = apple_csv.unwrap_or_else(|| ramdisk.apple_export_csv_path());
-            if !apple_path.exists() {
-                println!(
-                    "Please export Apple Passwords CSV directly to: {:?}",
-                    apple_path
-                );
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = ApplePasswordsProvider::open_passwords_app();
+            let apple_path = if let Some(explicit) = apple_csv {
+                explicit
+            } else {
+                let mut detected = RamDiskWatcher::scan_directory(ramdisk.mount_point())
+                    .apple_csv_path
+                    .map(PathBuf::from);
+                if detected.is_none() {
+                    println!(
+                        "Opening Apple Passwords.app — choose File -> Export All Passwords to File... and save into {:?}",
+                        ramdisk.mount_point()
+                    );
+                    println!("Waiting up to 180s for Apple Passwords CSV on /Volumes/PassyncRAM (Ctrl+C to cancel)...");
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = ApplePasswordsProvider::open_passwords_app();
+                    }
+                    for _ in 0..360 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        if let Some(found) = RamDiskWatcher::scan_directory(ramdisk.mount_point())
+                            .apple_csv_path
+                        {
+                            println!("✓ Auto-detected Apple Passwords CSV: {}", found);
+                            detected = Some(PathBuf::from(found));
+                            break;
+                        }
+                    }
                 }
-                anyhow::bail!(
-                    "Waiting for Apple CSV at {:?}. Re-run with `--apple-csv {:?}` once exported.",
-                    apple_path,
-                    apple_path
-                );
-            }
+                detected.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Timed out waiting for Apple Passwords CSV on {:?}.",
+                        ramdisk.mount_point()
+                    )
+                })?
+            };
 
             let apple_entries = ApplePasswordsProvider::read_csv_file(&apple_path)?;
             let profiles = ChromeProvider::discover_profiles();
@@ -314,7 +333,13 @@ fn main() -> Result<()> {
                 .find(|p| p.profile_name == profile)
                 .cloned();
 
-            let chrome_entries = match chrome_csv {
+            let auto_chrome_csv = chrome_csv.or_else(|| {
+                RamDiskWatcher::scan_directory(ramdisk.mount_point())
+                    .chrome_csv_path
+                    .map(PathBuf::from)
+            });
+
+            let chrome_entries = match auto_chrome_csv {
                 Some(path) => ChromeProvider::read_csv_file(&path)?,
                 None => {
                     let target_prof = target_prof_opt

@@ -496,7 +496,7 @@ impl ChromeProvider {
         if let Err(e) = std::fs::File::open(db_path) {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 return Err(anyhow!(
-                    "macOS App Management / TCC blocked direct reading of Chrome's SQLite file ({:?}). Either: (1) Export Chrome passwords to /Volumes/PassyncRAM/chrome_export.csv (Zero permissions needed!), OR (2) Enable 'passync' in System Settings -> Privacy & Security -> Full Disk Access for 0-click direct SQLite reading.",
+                    "macOS TCC blocked direct reading of Chrome's SQLite file ({:?}). Either: (1) Export Chrome passwords to /Volumes/PassyncRAM/chrome_export.csv (zero permissions needed), OR (2) Grant Full Disk Access in System Settings -> Privacy & Security -> Full Disk Access to 'passync.app' (and to your Terminal app when running the CLI).",
                     db_path
                 ));
             }
