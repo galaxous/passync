@@ -1,5 +1,6 @@
 pub mod apple;
 pub mod audit;
+pub mod backup;
 pub mod bitwarden;
 pub mod chrome;
 pub mod firefox;
@@ -18,6 +19,7 @@ pub use audit::{
     AuditAccountRef, BreachFinding, HygieneAuditReport, PasswordHygieneAuditor,
     ReusedPasswordGroup, WeakPasswordFinding,
 };
+pub use backup::EncryptedVaultBackup;
 pub use bitwarden::BitwardenProvider;
 pub use chrome::{ChromeProfileInfo, ChromeProvider, ChromiumBrowser};
 pub use firefox::FirefoxProvider;

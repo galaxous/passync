@@ -1,113 +1,104 @@
 <p align="center">
-  <img src="assets/brand/passync-logo-master.png" width="112" height="112" alt="passync Dual-Vault Bridge Logo" />
+  <img src="assets/brand/passync-logo-master.png" width="116" height="116" alt="passync Dual-Vault Bridge Logo" />
 </p>
 
-# passync
+<h1 align="center">passync</h1>
 
-**Zero-Disk-Plaintext, 3-Way Password Manager Synchronizer for macOS (`iCloud Passwords` ↔ `Google Password Manager`).**
+<p align="center">
+  <strong>Zero-Disk-Plaintext, 3-Way Password Manager Synchronizer, Migrator &amp; Hygiene Auditor for macOS</strong><br/>
+  <code>iCloud Passwords</code> ↔ <code>Chrome / Brave / Arc / Edge / Vivaldi</code> • <code>Bitwarden</code> • <code>Proton Pass</code> • <code>1Password</code> • <code>KeePassXC</code> • <code>Firefox</code>
+</p>
 
-`passync` is a lightweight native **Rust + Tauri v2 macOS Menu Bar application** (and companion CLI) that keeps **Apple Passwords (iCloud Keychain)** and **Google Password Manager (Chrome)** in sync with full **3-way merge detection** (additions, password updates, and deletions) while ensuring **not a single byte of plaintext password ever touches your SSD**.
-
----
-
-## Architecture
-
-1. **`crates/passync-core`**:
-   - `model`: Canonical credential normalization (`(host, port, username)`), `Zeroizing<String>` memory guards, and round-trip `OTPAuth` preservation.
-   - `state`: Zero-knowledge SQLite state database using a 256-bit HMAC key stored in the macOS login Keychain (`com.galaxous.passync.state-key`) and keyed `BLAKE3` hashes.
-   - `merge`: Deterministic 12-case 3-way merge engine handling additions, single-sided password/metadata updates, single-sided deletions, and true modify-modify / modify-delete conflicts.
-   - `chrome`: Direct discovery and in-memory AES-128-CBC (`v10`) decryption for the entire **Chromium Family** (`Google Chrome`, `Brave`, `Arc`, `Microsoft Edge`, `Vivaldi`) via per-browser macOS Keychain `Safe Storage`, plus direct SQLite deletion when closed and cross-platform user-data path resolution.
-   - `apple`, `bitwarden`, `proton`, `onepassword`, `keepassxc`, `firefox`: 7 built-in `PasswordProvider` implementations with native `OTPAuth` preservation (`passync providers`).
-   - `audit`: Strictly in-memory **Password Hygiene Auditor** using ephemeral keyed `BLAKE3` hashes to flag reused and weak passwords without ever logging plaintext.
-   - `ramdisk`: Ephemeral `hdiutil` + `diskutil` HFS+ RAM disk at `/Volumes/PassyncRAM` on macOS (and `/dev/shm` `tmpfs` on Linux) with `chmod 700` and automatic file zeroization on drop.
-   - `watcher`: Real-time `notify` (`FSEvents`) watcher monitoring Chrome SQLite databases without polling or cron jobs.
-2. **`crates/passync-cli`**:
-   - Command-line interface for `status`, `providers`, `diff`, and `sync`.
-3. **`crates/passync-app` & `ui/`**:
-   - Native macOS Menu Bar app built with **Tauri v2**, **React + TypeScript + Tailwind CSS**, and an in-process Objective-C **`AXUIElement` bridge** (`macos/apple_passwords_bridge.m`) for 1-click Touch ID iCloud Passwords export, import, in-place password update, and automatic baseline commit.
+<p align="center">
+  <a href="https://github.com/galaxous/passync/releases/latest"><img src="https://img.shields.io/github/v/release/galaxous/passync?style=flat-square&color=10B981" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%2013%2B-1D4ED8?style=flat-square" alt="macOS 13+" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%20v2-0E7490?style=flat-square" alt="Rust + Tauri v2" />
+  <img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" />
+</p>
 
 ---
 
-## Quick Start
+## Highlights (`v2.1.0`)
 
-### Option 1: Homebrew Cask or One-Line Install & Update (Recommended — Zero Quarantine / Preserves macOS Permissions)
-Install via Homebrew Cask:
+| Feature | How `passync` Does It |
+| :--- | :--- |
+| **Zero-Disk-Plaintext** | Ephemeral 16 MB HFS+ RAM disk (`/Volumes/PassyncRAM` on macOS, `/dev/shm` `tmpfs` on Linux) with `chmod 700` and automatic zeroization on drop. |
+| **Zero-Knowledge Baseline** | `state.sqlite` stores **only keyed BLAKE3 hashes** (256-bit key in macOS Keychain) + zero-knowledge `sync_history` counts — zero domains, usernames, or passwords on SSD. |
+| **1-Click Native Touch ID Bridge** | In-process Objective-C `AXUIElement` bridge (`macos/apple_passwords_bridge.m`) for 1-click Touch ID iCloud Passwords export, import, in-place update, and Menu Bar sync. |
+| **Full Chromium Family** | Direct read-only SQLite + per-browser Keychain `Safe Storage` decryption for **Google Chrome, Brave, Arc, Microsoft Edge, and Vivaldi** (plus Linux `v11` / Windows DPAPI support). |
+| **7-Provider Vault Migrator** | Lossless conversion (preserving `OTPAuth` 2FA/TOTP) between **Apple Passwords, Chrome, Bitwarden/Vaultwarden, Proton Pass, 1Password, KeePassXC, and Firefox**. |
+| **Password Hygiene & HIBP Audit** | Strictly in-memory reused/weak password scoring + **Have I Been Pwned k-Anonymity** breach check (only the first 5 SHA-1 hash chars leave your Mac). |
+| **Authenticated Cold Backups** | Single-file `.passync.enc` cold backups encrypted with **AES-256-CBC + PBKDF2 (210k iters) + keyed BLAKE3 MAC** (`passync backup` / `passync restore`). |
+
+---
+
+## Quick Install (macOS)
+
+### Option 1: Homebrew Cask (Installs `passync.app` + `passync` CLI)
 ```bash
 brew install --cask galaxous/tap/passync
 ```
-Or install/update the latest GitHub Release (`passync.app`) directly into `/Applications/passync.app`, stripping browser quarantine flags and preserving all your macOS Full Disk Access / Accessibility / Keychain permissions across updates:
+
+### Option 2: One-Line Installer & Updater (Zero Quarantine, Preserves macOS Permissions)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/galaxous/passync/main/scripts/update.sh | bash
 ```
-*(Once installed, you can also update anytime with 1 click directly from the Menu Bar icon: **`Check & Install Latest GitHub Release... (⌘U)`**)*
-
-### Option 2: First-Time macOS Permission Setup (For 0-Click Direct Chrome SQLite Reading)
-`passync` supports **two modes** for reading Google Chrome passwords:
-1. **Zero-Permission RAM Disk CSV Mode:** Click **`Mount Ephemeral RAM Disk`** in `passync` and export your Apple Passwords and Chrome CSVs into `/Volumes/PassyncRAM`. `passync` auto-detects both files in RAM without needing any macOS privacy toggles.
-2. **0-Click Direct Chrome SQLite Mode:** To let `passync` read `~/Library/Application Support/Google/Chrome/Default/Login Data` directly in the background without exporting CSVs:
-   - Make sure you run `passync` from **`/Applications/passync.app`** (do **not** launch it directly from inside the mounted `.dmg` window).
-   - Open **System Settings → Privacy & Security → Full Disk Access**, click **`+`**, and add **`/Applications/passync.app`**.
-   - Click **`Analyze 3-Way Diff`** in `passync`. When macOS prompts *"passync would like to access data from other apps"*, click **"Allow"**, and when Keychain prompts for `"Chrome Safe Storage"`, click **"Always Allow"**.
-   - Because all releases (`v0.4.0+`) are signed with a persistent **`Passync Developer`** X.509 certificate in GitHub Actions, your permissions are permanently preserved across future version updates!
-   - *(Troubleshooting: If you accidentally clicked "Don't Allow" on the macOS App Data prompt, reset the prompt with: `tccutil reset SystemPolicyAppData com.galaxous.passync && tccutil reset SystemPolicyAppDataDetailed com.galaxous.passync`)*
-
-### Prerequisites (Building from Source)
-- macOS 13+ (Ventura, Sonoma, Sequoia, or newer)
-- Rust toolchain (`cargo`, `rustc`)
-- Node.js 20+ (for building the Tauri frontend in `ui/`)
-
-### Run Tests
-```bash
-cargo test --workspace
-```
-
-### Run CLI
-```bash
-# Inspect Chrome profiles & live diff status
-cargo run -p passync-cli -- status
-
-# Run interactive 3-way diff with ephemeral RAM disk
-cargo run -p passync-cli -- sync
-```
-
-### Run Menu Bar App
-```bash
-cd ui && npm install && npm run build
-cargo run -p passync-app
-```
-
-### Build Signed Drag-and-Drop macOS `.dmg` Installer
-```bash
-# 1. Default (Ad-Hoc / Self-Signed Hardened Runtime):
-# Builds release passync.app, signs with com.galaxous.passync identifier,
-# and creates target/release/bundle/dmg/passync_0.1.0_arm64.dmg (with /Applications symlink)
-./scripts/build-dmg.sh
-
-# 2. When you open an Apple Developer Account (Code Signing Only):
-# List your installed certificates first:
-security find-identity -v -p codesigning
-
-# Build & sign with your Developer ID Application certificate:
-CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build-dmg.sh
-
-# 3. Full Apple Developer Signing + Gatekeeper Notarization & Stapling:
-CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-APPLE_ID="your-apple-id@example.com" \
-APPLE_TEAM_ID="YOURTEAMID" \
-APPLE_APP_SPECIFIC_PASSWORD="xxxx-xxxx-xxxx-xxxx" \
-./scripts/build-dmg.sh
-```
-
-> **Note for External Users Downloading from GitHub Releases (Ad-Hoc Signed Builds):**
-> If installing a build downloaded from the internet that is not notarized with a paid Apple Developer account, remove the browser download quarantine flag once after dragging `passync.app` to `/Applications`:
-> ```bash
-> xattr -cr /Applications/passync.app
-> ```
+*(Once installed, update anytime in 1 click from the Menu Bar: **`Check & Install Latest GitHub Release... (⌘U)`**.)*
 
 ---
 
-## Roadmap & Future Providers
-`passync` **v1.0.0** focuses on making **iCloud Passwords ↔ Google Chrome** synchronization rock-solid. For upcoming providers (**Bitwarden/Vaultwarden, Firefox, 1Password, KeePassXC, Proton Pass**) and contributor guidelines using the [`PasswordProvider`](crates/passync-core/src/provider.rs) trait, see [ROADMAP.md](ROADMAP.md).
+## Terminal CLI (`passync`)
 
-## License
-MIT
+Installing `passync` automatically exposes the signed `passync` binary in your `PATH`:
+
+```bash
+# Check macOS permissions (Full Disk Access, Baseline DB, Browsers)
+passync doctor
+
+# List all 7 built-in providers & discovered local browsers
+passync providers
+
+# Inspect zero-knowledge baseline status & Chrome profiles
+passync status
+
+# Run in-memory Password Hygiene Audit + HIBP k-Anonymity breach check
+passync audit --browser chrome --profile Default --breach-check
+passync audit --csv /Volumes/PassyncRAM/apple_export.csv --breach-check
+
+# Convert between ANY of the 7 supported providers (lossless TOTP)
+passync convert --from bitwarden --to apple -i /Volumes/PassyncRAM/bw.json -o /Volumes/PassyncRAM/apple.csv
+
+# Create & restore authenticated AES-256 + BLAKE3 cold backups (.passync.enc)
+passync backup --from apple -i /Volumes/PassyncRAM/apple.csv -o ~/Desktop/vault.passync.enc --passphrase "your-passphrase"
+passync restore -i ~/Desktop/vault.passync.enc --to apple -o /Volumes/PassyncRAM/restored.csv --passphrase "your-passphrase"
+
+# View zero-knowledge sync history timeline
+passync history
+
+# Interactive 3-way sync session inside /Volumes/PassyncRAM
+passync sync
+```
+
+---
+
+## Building from Source
+
+### Prerequisites
+- macOS 13+ (Ventura, Sonoma, Sequoia, or newer)
+- Rust toolchain (`cargo`, `rustc`) & Node.js 20+
+
+```bash
+# Run all 18 unit & integration tests
+cargo test --workspace
+
+# Build signed passync.app (with embedded passync CLI) + drag-and-drop .dmg
+./scripts/build-dmg.sh
+```
+
+---
+
+## Brand & Design Assets
+Official Figma-ready layered vector SVGs (`Dual-Vault Bridge`), monochrome Menu Bar template SVGs, and color tokens live in [`assets/brand/`](assets/brand/BRAND.md).
+
+## Roadmap & License
+See [ROADMAP.md](ROADMAP.md) for the full delivery history. Licensed under **MIT**.

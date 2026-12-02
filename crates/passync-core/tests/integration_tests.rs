@@ -657,3 +657,35 @@ fn test_hibp_range_parser_vault_converter_and_sync_history() {
     assert_eq!(hist[0].added_count, 3);
     assert_eq!(hist[0].updated_count, 1);
 }
+
+#[test]
+fn test_encrypted_cold_backup_round_trip_and_tamper_detection() {
+    use passync_core::{CredentialEntry, EncryptedVaultBackup};
+
+    let entries = vec![CredentialEntry::new(
+        "ColdVault",
+        "https://vault.example.com",
+        "owner@example.com",
+        "Cold$torage2026!",
+        "Encrypted USB backup",
+        Some("otpauth://totp/Vault:owner?secret=COLDSECRET".to_string()),
+    )];
+
+    let mut blob = EncryptedVaultBackup::encrypt_entries(&entries, "MyMasterPassphrase!").unwrap();
+    let restored =
+        EncryptedVaultBackup::decrypt_entries(&blob, "MyMasterPassphrase!").unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].password(), "Cold$torage2026!");
+    assert_eq!(
+        restored[0].otp_auth(),
+        Some("otpauth://totp/Vault:owner?secret=COLDSECRET")
+    );
+
+    // Wrong passphrase must fail MAC verification
+    assert!(EncryptedVaultBackup::decrypt_entries(&blob, "WrongPassphrase").is_err());
+
+    // 1-bit tamper in ciphertext must fail MAC verification
+    let last = blob.len() - 1;
+    blob[last] ^= 0x01;
+    assert!(EncryptedVaultBackup::decrypt_entries(&blob, "MyMasterPassphrase!").is_err());
+}

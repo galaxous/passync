@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use passync_core::{
-    convert_vault_file, ApplePasswordsProvider, BitwardenProvider, ChromeProvider, ChromiumBrowser,
-    EphemeralRamDisk, FirefoxProvider, KeePassXCProvider, MergeAction, OnePasswordProvider,
-    PasswordHygieneAuditor, PasswordProvider, ProtonPassProvider, ProviderSource, RamDiskWatcher,
-    ThreeWayMerger, ZeroKnowledgeStateStore,
+    convert_vault_file, resolve_provider, ApplePasswordsProvider, BitwardenProvider,
+    ChromeProvider, ChromiumBrowser, EncryptedVaultBackup, EphemeralRamDisk, FirefoxProvider,
+    KeePassXCProvider, MergeAction, OnePasswordProvider, PasswordHygieneAuditor, PasswordProvider,
+    ProtonPassProvider, ProviderSource, RamDiskWatcher, ThreeWayMerger, ZeroKnowledgeStateStore,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -119,6 +119,42 @@ enum Commands {
     },
     /// Run environment & macOS permission diagnostics (FDA, Accessibility, Browsers, Baseline DB)
     Doctor,
+    /// Create an authenticated AES-256 + BLAKE3 encrypted cold backup (.passync.enc)
+    Backup {
+        /// Source provider when reading from --input CSV/JSON (apple, chrome, bitwarden, proton, 1password, keepassxc, firefox)
+        #[arg(long)]
+        from: Option<String>,
+        /// Input CSV/JSON file path (if omitted, reads directly from --browser / --profile SQLite)
+        #[arg(long, short = 'i')]
+        input: Option<PathBuf>,
+        /// Chromium browser to read when --input is omitted (default: chrome)
+        #[arg(long, default_value = "chrome")]
+        browser: String,
+        /// Browser profile name when --input is omitted (default: Default)
+        #[arg(long, default_value = "Default")]
+        profile: String,
+        /// Output encrypted backup file path (e.g. vault_backup.passync.enc)
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        /// Encryption passphrase (or set PASSYNC_BACKUP_PASSPHRASE env var)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Decrypt and restore an encrypted .passync.enc cold backup into any supported provider format
+    Restore {
+        /// Input encrypted .passync.enc backup file
+        #[arg(long, short = 'i')]
+        input: PathBuf,
+        /// Target provider format (apple, chrome, bitwarden, proton, 1password, keepassxc, firefox)
+        #[arg(long)]
+        to: String,
+        /// Output CSV path (preferably on /Volumes/PassyncRAM)
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        /// Decryption passphrase (or set PASSYNC_BACKUP_PASSPHRASE env var)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
 }
 
 fn default_state_db_path() -> PathBuf {
@@ -322,6 +358,69 @@ fn main() -> Result<()> {
                 } else {
                     "No (mounts automatically during sync)"
                 }
+            );
+            return Ok(());
+        }
+        Commands::Backup {
+            from,
+            input,
+            browser,
+            profile,
+            output,
+            passphrase,
+        } => {
+            let entries = if let Some(in_path) = input {
+                let prov_id = from.as_deref().unwrap_or("apple");
+                let prov = resolve_provider(prov_id)?;
+                prov.read_csv(&in_path)?
+            } else {
+                let b = ChromiumBrowser::from_id(&browser);
+                let profiles = ChromeProvider::discover_profiles_for_browser(b);
+                let target = profiles
+                    .into_iter()
+                    .find(|p| p.profile_name == profile)
+                    .with_context(|| {
+                        format!("{} profile '{}' not found.", b.display_name(), profile)
+                    })?;
+                let key = ChromeProvider::get_macos_browser_key(b)?;
+                ChromeProvider::read_profile_entries(&target, &key)?
+            };
+            let effective_pass = passphrase
+                .or_else(|| std::env::var("PASSYNC_BACKUP_PASSPHRASE").ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Passphrase required: pass --passphrase <pw> or set PASSYNC_BACKUP_PASSPHRASE"
+                    )
+                })?;
+            EncryptedVaultBackup::write_backup_file(&output, &entries, &effective_pass)?;
+            println!(
+                "✓ Encrypted {} credential(s) into {:?} (AES-256-CBC + PBKDF2 210k + BLAKE3 MAC, mode 0600)",
+                entries.len(),
+                output
+            );
+            return Ok(());
+        }
+        Commands::Restore {
+            input,
+            to,
+            output,
+            passphrase,
+        } => {
+            let effective_pass = passphrase
+                .or_else(|| std::env::var("PASSYNC_BACKUP_PASSPHRASE").ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Passphrase required: pass --passphrase <pw> or set PASSYNC_BACKUP_PASSPHRASE"
+                    )
+                })?;
+            let entries = EncryptedVaultBackup::read_backup_file(&input, &effective_pass)?;
+            let target = resolve_provider(&to)?;
+            target.write_csv(&output, &entries)?;
+            println!(
+                "✓ Verified MAC & restored {} credential(s) into '{}' format at {:?}",
+                entries.len(),
+                target.display_name(),
+                output
             );
             return Ok(());
         }
